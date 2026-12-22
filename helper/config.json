@@ -18,5 +18,9 @@
   "max_hours": 4,
   "_save_files": "true 면 이 폴더의 subs 폴더에 .smi / .srt 파일도 함께 저장합니다.",
   "save_files": true,
+  "_file_lang": "가진 영상 파일용 설정. 원어(auto/ja/en/es...), 말투(auto/banmal/jondaet), .srt 도 만들지",
+  "file_lang": "auto",
+  "file_tone": "auto",
+  "file_srt": false,
   "keep_media": false
 }

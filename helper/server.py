@@ -31,7 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 SR = 16000
 HERE = Path(__file__).resolve().parent
 
@@ -52,6 +52,10 @@ DEFAULTS = {
     # 기타
     "max_hours": 4,
     "save_files": True,                  # helper/subs 폴더에 .smi / .srt 도 같이 저장
+    # 가진 영상 파일로 만들 때
+    "file_lang": "auto",                 # ja / en / es ... 로 정해 두면 더 정확
+    "file_tone": "auto",                 # auto / banmal / jondaet
+    "file_srt": False,                   # .smi 와 함께 .srt 도 만들지
     "keep_media": False,                 # 받아 온 소리 파일을 끝나고 남길지
 }
 
@@ -423,11 +427,44 @@ def translate_cues(tr, cues, opts, progress, should_stop):
 
 # ───────────────────────── 소리 받아 오기 ─────────────────────────
 
+SMI_MARK = " [SmiAG]"
+
+
 class JobError(Exception):
     pass
 
 
-def download_audio(cands, referer, workdir, on_pct, should_stop):
+def probe_media(path):
+    """(소리가 있는가, 길이 초 또는 None)"""
+    ff = ffmpeg_exe()
+    if not ff:
+        return True, None
+    r = subprocess.run([ff, "-nostdin", "-hide_banner", "-i", path], capture_output=True)
+    t = r.stderr.decode("utf-8", "replace")
+    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", t)
+    dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
+    return re.search(r"Stream #.*Audio:", t) is not None, dur
+
+
+def disable_quick_edit():
+    """윈도우: 검은 창을 클릭해도 프로그램이 멈추지 않게 한다."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.GetStdHandle.restype = wintypes.HANDLE
+        k.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        h, mode = k.GetStdHandle(-10 & 0xFFFFFFFF), wintypes.DWORD()
+        if k.GetConsoleMode(h, ctypes.byref(mode)):
+            k.SetConsoleMode(h, (mode.value & ~0x0040) | 0x0080)
+    except Exception:
+        pass
+
+
+def download_audio(cands, referer, workdir, on_pct, should_stop, expect=0):
     """후보 링크를 차례로 시도해서 소리가 들어 있는 파일 하나를 받는다."""
     import yt_dlp
 
@@ -461,9 +498,19 @@ def download_audio(cands, referer, workdir, on_pct, should_stop):
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
             files = [f for f in glob.glob(os.path.join(out, "media.*")) if not f.endswith(".part")]
-            if files:
-                return max(files, key=os.path.getsize), (info or {}).get("title") or ""
-            last = "파일이 만들어지지 않았습니다"
+            if not files:
+                last = "파일이 만들어지지 않았습니다"
+            else:
+                f = max(files, key=os.path.getsize)
+                has_audio, dur = probe_media(f)
+                if not has_audio:
+                    last = "받은 파일에 소리가 없습니다 (미리보기 영상일 수 있음)"
+                elif expect and dur and dur < expect * 0.8:
+                    last = f"받은 파일이 본 영상보다 짧습니다 ({fmt_clock(dur)} / {fmt_clock(expect)})"
+                else:
+                    return f, (info or {}).get("title") or ""
+                shutil.rmtree(out, ignore_errors=True)
+            log(f"  넘어감({i + 1}/{len(cands)}): {last}")
         except yt_dlp.utils.DownloadCancelled:
             raise JobError("취소됨")
         except Exception as e:
@@ -589,6 +636,8 @@ class Engine:
             try:
                 if job.kind == "link":
                     self._run_link(job)
+                elif job.kind == "file":
+                    self._run_file(job)
                 else:
                     self._run_retranslate(job)
                 if job.cancel:
@@ -659,15 +708,47 @@ class Engine:
         title = job.p.get("title") or ""
         job.result = {"cues": cues, "note": scene, "warn": warn, "dur": round(dur, 2), "title": title,
                       "translator": self.tr.model, "stt": self.stt.name or ""}
-        if self.cfg.get("save_files") and cues and not job.cancel:
+        if job.p.get("path"):
+            if cues and not job.cancel:
+                job.result["saved"] = self._save_beside(Path(job.p["path"]), cues, title)
+        elif self.cfg.get("save_files") and cues and not job.cancel:
             try:
                 d = HERE / "subs"
                 d.mkdir(exist_ok=True)
                 name = safe_name(title)
-                (d / (name + ".smi")).write_text(to_smi(cues, title), encoding="utf-8-sig")
-                (d / (name + ".srt")).write_text(to_srt(cues), encoding="utf-8-sig")
+                (d / (name + ".smi")).write_bytes(to_smi(cues, title).encode("utf-8-sig"))
+                (d / (name + ".srt")).write_bytes(to_srt(cues).encode("utf-8-sig"))
             except Exception as e:
                 log("파일 저장 실패(무시):", e)
+
+    def _save_beside(self, video, cues, title):
+        """영상 옆에 같은 이름으로 저장. 원래 있던 남의 자막은 덮어쓰지 않는다."""
+        saved = []
+        kinds = [(".smi", to_smi(cues, title + SMI_MARK))]
+        if self.cfg.get("file_srt"):
+            kinds.append((".srt", to_srt(cues)))
+        for ext, text in kinds:
+            out = video.with_name(video.stem + ext)
+            if out.exists() and not (ext == ".smi" and SMI_MARK.encode() in out.read_bytes()[:4000]):
+                out = video.with_name(video.stem + ".SmiAG" + ext)
+            try:
+                out.write_bytes(text.encode("utf-8-sig"))
+            except OSError as e:
+                raise JobError(f"자막을 저장하지 못했습니다: {out} ({e.strerror})")
+            saved.append(str(out))
+        return saved
+
+    def _run_file(self, job):
+        path = Path(job.p["path"])
+        if not path.is_file():
+            raise JobError(f"파일을 찾지 못했습니다: {path}")
+        if not probe_media(str(path))[0]:
+            raise JobError("이 파일에는 소리가 없습니다.")
+        work = tempfile.mkdtemp(prefix="livesub_")
+        try:
+            self._process(job, str(path), work)
+        finally:
+            self._cleanup(work)
 
     def _run_link(self, job):
         p = job.p
@@ -678,13 +759,28 @@ class Engine:
         if not cands:
             raise JobError("링크가 없습니다.")
         work = tempfile.mkdtemp(prefix="livesub_")
-        pcm = None
         try:
             job.set("download", 0, "소리 받아 오는 중")
             path, dl_title = download_audio(cands[:6], p.get("url"), work,
-                                            lambda x: job.set(pct=x), lambda: job.cancel)
+                                            lambda x: job.set(pct=x), lambda: job.cancel,
+                                            float(p.get("expect") or 0))
             if not p.get("title"):
                 p["title"] = dl_title
+            self._process(job, path, work)
+        finally:
+            self._cleanup(work)
+
+    def _cleanup(self, work):
+        if self.cfg["unload_between_stages"]:
+            self.tr.unload()
+        gc.collect()                     # 윈도우: 파일을 놓아야 지울 수 있다
+        if not self.cfg.get("keep_media"):
+            shutil.rmtree(work, ignore_errors=True)
+
+    def _process(self, job, path, work):
+        """소리 꺼내기 → 받아쓰기 → 번역 → 저장"""
+        p, pcm = job.p, None
+        try:
             job.set("download", 100, "소리 꺼내는 중")
             pcm = decode_to_pcm(path, work, float(self.cfg["max_hours"]))
             dur = len(pcm) / SR
@@ -706,12 +802,7 @@ class Engine:
             cues, scene, warn = self._translate(job, cues, p)
             self._finish(job, cues, scene, warn, dur)
         finally:
-            if self.cfg["unload_between_stages"]:
-                self.tr.unload()
             pcm = None
-            gc.collect()                 # 윈도우: 파일을 놓아야 지울 수 있다
-            if not self.cfg.get("keep_media"):
-                shutil.rmtree(work, ignore_errors=True)
 
     def _run_retranslate(self, job):
         p = job.p
@@ -768,6 +859,9 @@ class Handler(BaseHTTPRequestHandler):
         if host not in ("127.0.0.1", "localhost"):
             return False
         origin = self.headers.get("Origin") or ""
+        # 영상 파일 도구(file_subs.py). 웹 페이지는 Origin 이 붙고 이 머리말을 보낼 수 없다
+        if self.headers.get("X-SmiAG-Local") == "1" and origin == "":
+            return True
         if self.command == "GET":
             return origin == "" or origin.startswith("chrome-extension://")
         return origin.startswith("chrome-extension://")
@@ -807,6 +901,10 @@ class Handler(BaseHTTPRequestHandler):
             if not re.match(r"^https?://", str(body.get("url") or "")):
                 return self._send(400, {"error": "링크가 올바르지 않습니다"})
             return self._send(200, ENGINE.submit("link", body).view())
+        if self.path == "/files":
+            if self.headers.get("X-SmiAG-Local") != "1" or not os.path.isfile(str(body.get("path") or "")):
+                return self._send(400, {"error": "파일을 찾지 못했습니다"})
+            return self._send(200, ENGINE.submit("file", body).view())
         if self.path == "/retranslate":
             return self._send(200, ENGINE.submit("retranslate", body).view())
         m = re.fullmatch(r"/jobs/([0-9a-f]{12})/cancel", self.path)
@@ -826,6 +924,7 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+    disable_quick_edit()
     cfg = load_config()
     setup_nvidia_dlls()
     ENGINE = Engine(cfg)

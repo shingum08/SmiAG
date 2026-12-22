@@ -103,16 +103,17 @@ chrome.runtime.onInstalled.addListener(() => pollJobs());
 // 탭이 닫히면 그 탭에서 본 영상 주소 메모를 지운다
 chrome.tabs.onRemoved.addListener((tabId) => chrome.storage.session.remove('media:' + tabId));
 
-async function candidatesFor(tabId, pageUrl) {
+async function mediaFor(tabId, pageUrl) {
   const k = 'media:' + tabId;
   const frames = ((await chrome.storage.session.get(k))[k]) || {};
   const out = [];
   const add = (u) => { if (u && /^https?:\/\//.test(u) && u !== pageUrl && !out.includes(u)) out.push(u); };
-  const list = Object.values(frames).sort((a, b) => (b.dur || 0) - (a.dur || 0));
+  // 같은 탭에서 먼저 봤던 다른 페이지의 주소는 뺀다
+  const list = Object.values(frames).filter((f) => f.page === LS.keyOf(pageUrl)).sort((a, b) => (b.dur || 0) - (a.dur || 0));
   for (const f of list) add(f.src);
   for (const f of list) (f.m3u8 || []).forEach(add);
   for (const f of list) if (!f.top) add(f.frameUrl);
-  return out.slice(0, 5);
+  return { candidates: out.slice(0, 5), expect: list.length ? (list[0].dur || 0) : 0 };
 }
 
 const handlers = {
@@ -121,7 +122,7 @@ const handlers = {
     if (!sender.tab) return;
     const k = 'media:' + sender.tab.id;
     const frames = ((await chrome.storage.session.get(k))[k]) || {};
-    frames[sender.frameId] = Object.assign({ top: sender.frameId === 0 }, msg.info);
+    frames[sender.frameId] = Object.assign({ top: sender.frameId === 0, page: LS.keyOf(sender.tab.url || '') }, msg.info);
     await chrome.storage.session.set({ [k]: frames });
   },
 
@@ -143,8 +144,9 @@ const handlers = {
   async start(msg) {
     const key = LS.keyOf(msg.url);
     const s = await LS.getSettings();
+    const media = await mediaFor(msg.tabId, msg.url);
     const body = {
-      url: msg.url, title: msg.title || '', candidates: await candidatesFor(msg.tabId, msg.url),
+      url: msg.url, title: msg.title || '', candidates: media.candidates, expect: media.expect,
       lang: msg.lang || s.lang, tone: msg.tone || s.tone, notes: msg.notes || '', skip_interj: s.skipInterj,
     };
     const r = await helper('/jobs', body);

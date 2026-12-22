@@ -34,13 +34,16 @@
     return best;
   }
 
+  // 페이지가 불러오는 영상 목록(.m3u8) 주소를 모아 둔다. 재생을 눌러야 불러오는 곳도 있다
+  const playlists = new Set();
+  try {
+    new PerformanceObserver((l) => {
+      for (const e of l.getEntries()) if (/\.m3u8(\?|$)/i.test(e.name)) playlists.add(e.name);
+    }).observe({ type: 'resource', buffered: true });
+  } catch (e) { /* 무시 */ }
+
   function mediaInfo(v) {
-    let m3u8 = [];
-    try {
-      m3u8 = performance.getEntriesByType('resource').map((e) => e.name)
-        .filter((n) => /\.m3u8(\?|$)/i.test(n));
-      m3u8 = [...new Set(m3u8)].slice(0, 3);   // 먼저 불러온 것이 보통 전체 목록(마스터)
-    } catch (e) { /* 무시 */ }
+    const m3u8 = [...playlists].slice(0, 3);   // 먼저 불러온 것이 보통 전체 목록(마스터)
     const src = v.currentSrc && /^https?:/.test(v.currentSrc) ? v.currentSrc : '';
     return { frameUrl: location.href, src, m3u8, dur: isFinite(v.duration) ? v.duration : 0 };
   }
@@ -174,7 +177,7 @@
     const v = pickVideo();
     if (!v) { if (video) { attach(null); matched = false; place(); if (host) host.style.display = 'none'; } lastSig = ''; return; }
     attach(v);
-    const sig = location.href + '|' + (v.currentSrc || '') + '|' + Math.round(isFinite(v.duration) ? v.duration : 0);
+    const sig = location.href + '|' + (v.currentSrc || '') + '|' + Math.round(isFinite(v.duration) ? v.duration : 0) + '|' + Math.min(3, playlists.size);
     if (sig !== lastSig) {
       lastSig = sig;
       send({ t: 'media', info: mediaInfo(v) });
