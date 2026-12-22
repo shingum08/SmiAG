@@ -58,6 +58,9 @@ class Local:
     def __init__(self, cfg):
         S.setup_nvidia_dlls()
         self.eng = S.Engine(cfg)
+        ok, msg = self.eng.tr.ensure()
+        if not ok:
+            print("주의:", msg)
 
     def submit(self, p):
         return self.eng.submit("file", p).id

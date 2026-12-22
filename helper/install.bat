@@ -28,10 +28,10 @@ echo [3/4] Installing packages. About 2 GB of downloads, this takes a while...
 if errorlevel 1 goto nopip
 
 echo.
-echo [4/4] Downloading the translation model (about 2.5 GB)...
+echo [4/4] Downloading the translation model (about 5 GB)...
 where ollama >nul 2>nul
 if errorlevel 1 goto noollama
-ollama pull hf.co/mlabonne/gemma-3-4b-it-abliterated-v2-GGUF:Q4_K_M
+ollama pull hf.co/TrevorJS/gemma-4-E4B-it-uncensored-GGUF:Q4_K_M
 if errorlevel 1 goto noollama
 
 echo.

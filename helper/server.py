@@ -31,7 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 SR = 16000
 HERE = Path(__file__).resolve().parent
 
@@ -45,7 +45,7 @@ DEFAULTS = {
     "beam_size": 5,
     # 번역
     "ollama_url": "http://127.0.0.1:11434",
-    "translate_model": "hf.co/mlabonne/gemma-3-4b-it-abliterated-v2-GGUF:Q4_K_M",
+    "translate_model": "hf.co/TrevorJS/gemma-4-E4B-it-uncensored-GGUF:Q4_K_M",
     "translate_num_ctx": 4096,
     "context_lines": 12,
     "unload_between_stages": True,       # 6GB 카드: 받아쓰기와 번역이 메모리를 번갈아 쓴다
@@ -311,13 +311,44 @@ class Translator:
             return True, "준비됨"
         return False, f"모델이 없습니다 → ollama pull {self.model}"
 
-    def chat(self, messages, num_predict=140, temperature=0.3):
-        r = self._post("/api/chat", {
-            "model": self.model, "messages": messages, "stream": False, "keep_alive": "10m",
+    def chat(self, messages, num_predict=140, temperature=0.2):
+        body = {
+            "model": self.model, "messages": messages, "stream": False, "keep_alive": "10m", "think": False,
             "options": {"temperature": temperature, "top_p": 0.9, "num_predict": num_predict,
                         "num_ctx": int(self.cfg["translate_num_ctx"])},
-        })
+        }
+        try:
+            r = self._post("/api/chat", body, timeout=600)
+        except OllamaError as e:
+            if "think" not in str(e):
+                raise
+            body.pop("think")                 # '생각' 설정을 모르는 모델
+            r = self._post("/api/chat", body, timeout=600)
         return (r.get("message") or {}).get("content", "")
+
+    def ensure(self):
+        """번역 모델이 없으면 받아 온다. 돌려줌: (준비됨, 안내)"""
+        ok, msg = self.check()
+        if ok or "ollama pull" not in msg:
+            return ok, msg
+        log(f"번역 모델을 처음 받습니다(약 5GB): {self.model}")
+        try:
+            req = urllib.request.Request(self.url + "/api/pull", data=json.dumps({"model": self.model}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            shown = -1
+            with urllib.request.urlopen(req, timeout=600) as r:
+                for line in r:
+                    d = json.loads(line or b"{}")
+                    if d.get("error"):
+                        return False, "모델을 받지 못했습니다: " + d["error"]
+                    if (d.get("total") or 0) > 1e8:
+                        pct = int(d.get("completed", 0) * 100 / d["total"])
+                        if pct // 5 != shown // 5:
+                            shown = pct
+                            log(f"  받는 중 {pct}%")
+        except Exception as e:
+            return False, f"모델을 받지 못했습니다: {e}"
+        return self.check()
 
     def unload(self):
         try:
@@ -327,63 +358,97 @@ class Translator:
 
 
 TONE_RULES = {
-    "auto": "원문의 말투를 그대로 따른다. 원문이 정중한 말(일본어 です・ます, 스페인어 usted 등)이면 "
-            "존댓말(해요체), 보통 말이면 반말로 옮긴다. 영어처럼 구분이 없는 말은 아래 '장면 메모'의 관계에 맞춘다.",
-    "banmal": "특별한 이유가 없으면 반말로 통일한다. 원문이 분명히 정중한 말일 때만 존댓말(해요체)을 쓴다.",
-    "jondaet": "특별한 이유가 없으면 존댓말(해요체)로 통일한다.",
+    "auto": "원문이 정중한 말이면 존댓말(~요), 보통 말이면 반말로 옮긴다. 구분이 없는 언어면 인물 관계에 맞추고, "
+            "같은 사람의 말투를 이유 없이 바꾸지 않는다.",
+    "banmal": "반말로 통일한다. 원문이 분명히 정중한 말일 때만 존댓말(~요)을 쓴다.",
+    "jondaet": "모든 줄을 존댓말(~요)로 통일한다.",
 }
+BATCH = 8
+_KANA = re.compile(r"[\u3041-\u3096\u30a1-\u30fa]")
+_HAN = re.compile(r"[\u4e00-\u9fff]")
+_HANGUL = re.compile(r"[가-힣]")
+_JA_POLITE = re.compile(r"(です|ます|ました|ません|ましょう|でしょう|ください|下さい|なさい(?!よ)|ございます|すみません)")
 
 
-def system_prompt(src_name, tone, scene, notes):
-    p = [
-        f"너는 영상 자막 번역가다. {src_name} 대사를 한국어 자막으로 옮긴다.",
-        "",
-        "규칙",
-        "- 번역문 한 줄만 출력한다. 설명, 따옴표, 원문, 괄호 주석을 붙이지 않는다.",
-        "- 자연스러운 한국어 구어체로, 자막답게 짧게 쓴다.",
-        "- 말투: " + TONE_RULES.get(tone, TONE_RULES["auto"]),
-        "- 같은 인물이 같은 상대에게 하는 말투는 앞에서 쓴 대로 유지한다. 이유 없이 반말과 존댓말을 섞지 않는다.",
-        "- 원문은 소리를 받아 적은 것이라 틀린 글자가 있을 수 있다. 앞뒤 흐름에 맞게 뜻을 잡는다.",
-        "- 뜻을 빼거나 바꾸거나 순화하지 않는다.",
-        "- '다음 대사'는 흐름을 보라고 주는 것이다. 번역하지 않는다.",
-    ]
-    if scene:
-        p += ["", "장면 메모(대본 전체를 보고 정리한 것)", scene]
-    if notes:
-        p += ["", "사용자가 준 메모(이것을 가장 우선한다)", notes]
-    return "\n".join(p)
-
-
-def clean_line(out, src):
-    t = (out or "").strip()
-    if not t:
+def tone_tag(src, lang, tone):
+    """일본어는 말끝으로 존대/반말을 확실히 알 수 있으니 줄마다 표시해 준다."""
+    if lang != "ja" or tone != "auto":
         return ""
-    t = [ln.strip() for ln in t.splitlines() if ln.strip()][0]
+    return "(존댓말) " if _JA_POLITE.search(src) else "(반말) "
+
+
+_KO_POLITE = re.compile(r"(요|죠|니다|니까|시오)[\s.?!~…,]*$")
+
+
+def fix_tone(tr, src_name, src, ko, tag):
+    """원문은 존댓말인데 반말로 나왔거나 그 반대면, 말투만 한 번 고쳐 본다."""
+    want = tag.startswith("(존댓말)")
+    if not tag or bool(_KO_POLITE.search(ko)) == want or len(ko) < 4:
+        return ko
+    how = "존댓말(~요)" if want else "반말"
+    out = tr.chat([{"role": "user", "content":
+                    f"아래 한국어 자막을 뜻은 그대로 두고 말투만 {how}로 바꿔라. 바꾼 문장 한 줄만 출력한다.\n\n{ko}"}], 100)
+    new = clean_line((out.strip().splitlines() or [""])[0])
+    return new if good_ko(new, src) and bool(_KO_POLITE.search(new)) == want else ko
+
+
+def clean_line(out):
+    t = (out or "").replace("**", "").replace("*", "").strip()
+    t = re.sub(r"^\((존댓말|반말)\)\s*", "", t)
     t = re.sub(r"^(번역|한국어|자막|대사)\s*[:：]\s*", "", t)
-    t = t.strip().strip("\"'“”‘’「」『』")
-    if len(t) > max(60, len(src) * 5):   # 설명을 늘어놓은 경우
-        t = t[: max(60, len(src) * 5)]
-    return t.strip()
+    return t.strip().strip("\"'“”‘’「」『』").strip()
+
+
+def good_ko(ko, src):
+    """번역다운가: 한글이 있고, 원문 글자가 남지 않았고, 터무니없이 길지 않다."""
+    if not ko or _KANA.search(ko) or _HAN.search(ko):
+        return False
+    if not _HANGUL.search(ko) and re.search(r"[^\W\d_]", ko):
+        return False
+    return len(ko) <= max(40, len(src) * 3)
+
+
+def parse_numbered(out, n):
+    got = {}
+    for ln in (out or "").splitlines():
+        m = re.match(r"^[\s*]*(\d+)\s*[.)．:：]\s*(.+)$", ln)
+        if m and 1 <= int(m.group(1)) <= n:
+            got.setdefault(int(m.group(1)) - 1, clean_line(m.group(2)))
+    return got
+
+
+def batch_prompt(src_name, lang, tone, scene, notes, prev, lines):
+    p = [f"너는 영화 자막 번역가다. 아래 {src_name} 대사를 자연스러운 한국어 구어체 자막으로 번역해라.",
+         "- 말투: " + TONE_RULES.get(tone, TONE_RULES["auto"])]
+    if any(tone_tag(x, lang, tone) for x in lines):
+        p.append("- 줄 앞의 (존댓말), (반말)은 원문의 말투다. 그대로 따르고, 표시는 출력하지 않는다.")
+    p += ["- 소리를 받아 적은 글이라 틀린 글자가 있을 수 있다. 앞뒤 흐름으로 뜻을 잡는다.",
+          "- 뜻을 빼거나 순화하지 않는다.",
+          "- 번호마다 한 줄씩, 같은 번호를 붙여 한국어 번역만 출력한다. 원문이나 설명은 쓰지 않는다."]
+    if notes:
+        p += ["", "[인물과 말투 메모 — 가장 우선]", notes]
+    if scene:
+        p += ["", "[장면]", scene]
+    if prev:
+        p += ["", "[앞 대사와 번역 — 참고만]"] + [f"{a} → {b}" for a, b in prev]
+    p += ["", "[번역할 대사]"] + [f"{i + 1}. {tone_tag(x, lang, tone)}{x}" for i, x in enumerate(lines)]
+    return [{"role": "user", "content": "\n".join(p)}]
 
 
 def make_scene_note(tr, src_name, lines):
-    if len(lines) < 6:
+    if len(lines) < 12:
         return ""
-    # 대본 처음부터 끝까지 고르게 뽑는다 (글자 수 3200 안쪽)
+    # 대본 처음부터 끝까지 고르게 뽑는다 (글자 수 2400 안쪽)
     chars = sum(len(ln) + 1 for ln in lines)
-    step = max(1, -(-chars // 3200))
-    sample = lines[::step]
-    user = (
-        f"아래는 영상에서 받아 적은 {src_name} 대사다(일부 발췌, 받아쓰기 오류 있음).\n\n"
-        + "\n".join(sample)
-        + "\n\n한국어로 3줄 이내로 정리해라.\n1) 어떤 상황인지\n2) 등장인물과 서로의 관계\n"
-          "3) 한국어 자막에서 누가 누구에게 반말/존댓말을 쓰면 자연스러운지\n추측이 어려운 항목은 '불명'이라고 쓴다."
-    )
-    out = tr.chat([
-        {"role": "system", "content": "너는 영상 대본을 읽고 번역 방침을 정리하는 편집자다."},
-        {"role": "user", "content": user},
-    ], num_predict=260, temperature=0.2)
-    return out.strip()[:600]
+    sample = lines[::max(1, -(-chars // 2400))]
+    out = tr.chat([{"role": "user", "content":
+                    f"아래는 영상에서 받아 적은 {src_name} 대사의 일부다.\n\n" + "\n".join(sample)
+                    + "\n\n어떤 상황이고 등장인물이 서로 어떤 관계인지 한국어 두 문장으로만 써라. 모르면 '불명'이라고만 써라."}],
+                  num_predict=160)
+    note = re.sub(r"\s+", " ", out.replace("*", "").replace("#", "")).strip()[:300]
+    if "불명" in note or not _HANGUL.search(note) or _KANA.search(note):
+        return ""
+    return note
 
 
 def translate_cues(tr, cues, opts, progress, should_stop):
@@ -391,38 +456,47 @@ def translate_cues(tr, cues, opts, progress, should_stop):
     todo = [c for c in cues if c.get("src")]
     if not todo:
         return "", ""
-    lang = max(set(c.get("lang") or "" for c in todo), key=[c.get("lang") or "" for c in todo].count)
+    langs = [c.get("lang") or "" for c in todo]
+    lang = max(set(langs), key=langs.count)
     src_name = LANG_NAMES.get(lang, "외국어")
     if lang == "ko":
         for c in todo:
             c["ko"] = c["src"]
         return "", ""
+    tone, notes = opts.get("tone", "auto"), (opts.get("notes") or "").strip()[:800]
     progress(0, len(todo), "장면 파악 중")
     scene = make_scene_note(tr, src_name, [c["src"] for c in todo])
-    sysmsg = {"role": "system", "content": system_prompt(src_name, opts.get("tone", "auto"), scene,
-                                                         (opts.get("notes") or "").strip()[:800])}
-    k = int(tr.cfg["context_lines"])
-    hist = []
-    for i, c in enumerate(todo):
+    k = max(2, min(12, int(tr.cfg["context_lines"])))
+    prev, failed = [], 0
+    for i in range(0, len(todo), BATCH):
         if should_stop():
             break
-        user = "대사: " + c["src"]
-        nxt = [n["src"] for n in todo[i + 1: i + 3]]
-        if nxt:
-            user += "\n다음 대사: " + " / ".join(nxt)
-        msgs = [sysmsg]
-        for u, a in hist:
-            msgs.append({"role": "user", "content": u})
-            msgs.append({"role": "assistant", "content": a})
-        msgs.append({"role": "user", "content": user})
-        ko = clean_line(tr.chat(msgs), c["src"])
-        c["ko"] = ko or c["src"]
-        hist.append(("대사: " + c["src"], c["ko"]))
-        if len(hist) > 2 * k:          # 한꺼번에 잘라서 앞부분 재사용(속도)
-            hist = hist[-k:]
-        if i % 3 == 0 or i == len(todo) - 1:
-            progress(i + 1, len(todo), "번역 중")
-    return scene, ""
+        part = todo[i: i + BATCH]
+        lines = [c["src"] for c in part]
+        got = parse_numbered(tr.chat(batch_prompt(src_name, lang, tone, scene, notes, prev[-k:], lines),
+                                     num_predict=80 * len(lines)), len(lines))
+        for j, c in enumerate(part):
+            ko = got.get(j, "")
+            for temp in (0.2, 0.7):               # 이상한 줄만 따로 다시 시킨다
+                if good_ko(ko, c["src"]) or should_stop():
+                    break
+                one = tr.chat(batch_prompt(src_name, lang, tone, "", notes, [], [c["src"]]), 100, temp)
+                ko = parse_numbered(one, 1).get(0) or clean_line((one.strip().splitlines() or [""])[0])
+            if good_ko(ko, c["src"]):
+                if not notes:                     # 메모가 있으면 메모의 말투가 우선
+                    ko = fix_tone(tr, src_name, c["src"], ko, tone_tag(c["src"], lang, tone))
+                c["ko"] = ko
+                prev.append((c["src"], ko))       # 제대로 된 번역만 다음 줄의 참고로 쓴다
+            else:
+                c["ko"] = ""
+                failed += 1
+        progress(min(i + BATCH, len(todo)), len(todo), "번역 중")
+    warn = ""
+    if failed:
+        log(f"  번역하지 못한 줄 {failed}/{len(todo)}")
+        if failed > len(todo) * 0.1:
+            warn = f"{len(todo)}줄 가운데 {failed}줄은 번역하지 못해 원문으로 남겼습니다."
+    return scene, warn
 
 
 # ───────────────────────── 소리 받아 오기 ─────────────────────────
@@ -694,7 +768,7 @@ class Engine:
         try:
             def prog(done, tot, text):
                 job.set("translate", done * 100 / max(tot, 1), f"{text} — {done}/{tot}")
-            scene, _ = translate_cues(self.tr, keep, opts, prog, lambda: job.cancel)
+            scene, warn = translate_cues(self.tr, keep, opts, prog, lambda: job.cancel)
         except OllamaError as e:
             scene, warn = "", str(e) + " 원문만 저장했습니다. 고친 뒤 '번역 다시 하기'를 누르세요."
             log("번역 실패:", e)
@@ -938,7 +1012,7 @@ def main():
                 ENGINE.stt.unload()
         except Exception as e:
             log("받아쓰기 모델을 켜지 못했습니다:", e)
-    ok, msg = ENGINE.tr.check()
+    ok, msg = ENGINE.tr.ensure()
     log(f"번역 모델 {cfg['translate_model']}: {msg}")
     if not ffmpeg_exe():
         log("ffmpeg 을 찾지 못했습니다 — install.bat 을 다시 실행해 주세요")

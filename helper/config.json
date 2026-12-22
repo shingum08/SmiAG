@@ -10,7 +10,7 @@
   "beam_size": 5,
   "ollama_url": "http://127.0.0.1:11434",
   "_translate_model": "번역 모델. 바꾸면 명령 창에서 'ollama pull 모델이름' 으로 먼저 받아야 합니다.",
-  "translate_model": "hf.co/mlabonne/gemma-3-4b-it-abliterated-v2-GGUF:Q4_K_M",
+  "translate_model": "hf.co/TrevorJS/gemma-4-E4B-it-uncensored-GGUF:Q4_K_M",
   "translate_num_ctx": 4096,
   "context_lines": 12,
   "_unload_between_stages": "6GB 그래픽카드용: 받아쓰기와 번역이 메모리를 번갈아 씁니다.",

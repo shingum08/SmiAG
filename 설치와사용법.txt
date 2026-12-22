@@ -1,4 +1,4 @@
-﻿자막 도우미 0.3.0 — 설치와 사용법
+﻿자막 도우미 0.4.0 — 설치와 사용법
 ================================
 
 영상 페이지에서 버튼 한 번으로 한국어 자막을 만들어 두고,
@@ -17,7 +17,7 @@
 ② Ollama 설치: https://ollama.com/download
    설치하면 작업 표시줄 오른쪽 아래에 라마 아이콘이 떠 있습니다. (켜져 있어야 번역이 됩니다)
 ③ helper 폴더의 install.bat 을 더블클릭합니다.
-   내려받는 양이 5GB쯤 됩니다. "Install finished"가 나오면 끝입니다.
+   내려받는 양이 7GB쯤 됩니다. "Install finished"가 나오면 끝입니다.
 ④ helper 폴더의 start.bat 을 더블클릭합니다.
    처음에는 받아쓰기 모델(약 1.6GB)을 받느라 몇 분 걸립니다.
    "준비 완료"가 나오면 그 창을 켜 둔 채로 씁니다.
@@ -90,7 +90,7 @@ start.bat 창에 "그래픽카드로 받아쓰기를 못 켰습니다 … CPU �
   파일을 남기고 싶지 않으면 helper\config.json 에서 "save_files" 를 false 로 바꿉니다.
 · 받아 온 소리 파일은 받아쓰기가 끝나면 지웁니다.
 · 사이트 약관이 내려받기를 금지하는 경우가 있습니다. 본인이 볼 수 있는 영상에 개인 용도로만 쓰세요.
-· 번역 모델은 젬마 3 4B 무검열판입니다. (hf.co/mlabonne/gemma-3-4b-it-abliterated-v2-GGUF:Q4_K_M)
+· 번역 모델은 젬마 4 E4B 무검열판입니다. (hf.co/TrevorJS/gemma-4-E4B-it-uncensored-GGUF:Q4_K_M)
   원래 젬마와 비교하려면 명령 창에서 ollama pull gemma3:4b 를 실행하고,
   helper\config.json 의 translate_model 을 gemma3:4b 로 바꾼 뒤 start.bat 을 다시 켭니다.
 · 모델을 바꾸고 싶으면 helper\config.json 을 고칩니다. (안에 설명이 있습니다)
