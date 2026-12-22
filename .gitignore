@@ -1,0 +1,7 @@
+# 내 PC에만 남는 것
+helper/venv/
+helper/subs/
+__pycache__/
+*.pyc
+*.zip
+*.log

@@ -1,0 +1,157 @@
+const $ = (id) => document.getElementById(id);
+const ACTIVE = ['queued', 'download', 'stt', 'translate'];
+const STAGE = { queued: '차례 대기', download: '1/3 소리 받기', stt: '2/3 받아쓰기', translate: '3/3 번역' };
+
+let tab = null, key = '', pageOk = false, rec = null, settings = null, lastState = null, timer = null;
+
+const call = async (msg) => {
+  const r = await chrome.runtime.sendMessage(msg);
+  if (r && r.error) throw new Error(r.error);
+  return r;
+};
+
+function fill(sel, items, value) {
+  sel.innerHTML = '';
+  for (const [v, label] of items) {
+    const o = document.createElement('option'); o.value = v; o.textContent = label; sel.appendChild(o);
+  }
+  sel.value = value;
+}
+
+function showMsg(text) { $('msg').hidden = !text; $('msg').textContent = text || ''; }
+
+async function loadRec() {
+  const k = 'sub:' + key;
+  rec = (await chrome.storage.local.get(k))[k] || null;
+}
+
+function download(name, text) {
+  const blob = new Blob(['\ufeff' + text], { type: 'text/plain;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+function render() {
+  const st = lastState || { health: null, jobs: {} };
+  const h = st.health;
+  $('helper').className = 'pill ' + (h ? 'on' : 'off');
+  $('helper').textContent = h ? '도우미 연결됨' : '도우미 꺼짐';
+  $('helperHelp').hidden = !!h || lastState === null;
+  const trBad = h && h.translator && !h.translator.ok;
+  $('trWarn').hidden = !trBad;
+  if (trBad) $('trWarn').textContent = '번역 모델 ' + h.translator.model + ': ' + h.translator.msg;
+
+  const jobs = Object.entries(st.jobs || {}).map(([id, j]) => Object.assign({ id }, j));
+  const mine = jobs.filter((j) => j.key === key).sort((a, b) => b.started - a.started)[0];
+  const running = mine && ACTIVE.includes(mine.state);
+
+  $('pageTitle').textContent = pageOk ? (tab.title || tab.url) : '';
+  $('vNoPage').hidden = pageOk;
+  $('vJob').hidden = !(pageOk && running);
+  $('vRec').hidden = !(pageOk && !running && rec);
+  $('vNew').hidden = !(pageOk && !running && !rec);
+
+  if (running) {
+    $('jobBar').style.width = (mine.state === 'queued' ? 0 : mine.pct) + '%';
+    $('jobText').textContent = (STAGE[mine.state] || '') + ' · ' + (mine.offline ? '도우미 연결이 끊겼습니다. 다시 켜면 이어서 확인합니다.' : (mine.text || ''));
+    $('btnCancel').onclick = async () => { await call({ t: 'cancel', id: mine.id }); refresh(); };
+  } else if (mine && (mine.state === 'error') && !rec) {
+    showMsg('만들지 못했습니다: ' + (mine.text || ''));
+  }
+
+  if (rec && !running) {
+    $('recInfo').textContent = '자막 ' + rec.cues.length + '줄 · ' + LS.clock(rec.dur);
+    $('offset').textContent = ((rec.offset || 0) > 0 ? '+' : '') + (rec.offset || 0).toFixed(1) + '초';
+    $('recWarn').hidden = !rec.warn; $('recWarn').textContent = rec.warn || '';
+    $('sceneNote').hidden = !rec.note; $('sceneNote').textContent = rec.note ? '지난번에 파악한 장면: ' + rec.note : '';
+  }
+  $('btnStart').disabled = !h;
+  $('btnRedo').disabled = !h;
+
+  const others = jobs.filter((j) => j.key !== key && (ACTIVE.includes(j.state) || j.state === 'error'))
+    .sort((a, b) => a.started - b.started);
+  $('others').hidden = others.length === 0;
+  $('jobList').innerHTML = '';
+  for (const j of others) {
+    const li = document.createElement('li');
+    const name = document.createElement('div'); name.className = 'name';
+    const t = document.createElement('div'); t.textContent = j.title || j.url;
+    const s = document.createElement('small');
+    s.textContent = j.state === 'error' ? '실패: ' + (j.text || '') : (STAGE[j.state] || '') + (j.state === 'queued' ? '' : ' ' + Math.round(j.pct || 0) + '%');
+    name.append(t, s);
+    const b = document.createElement('button');
+    b.textContent = j.state === 'error' ? '지우기' : '취소';
+    b.onclick = async () => { await call({ t: j.state === 'error' ? 'dismiss' : 'cancel', id: j.id }); refresh(); };
+    li.append(name, b);
+    $('jobList').appendChild(li);
+  }
+}
+
+let prevDone = '';
+async function refresh() {
+  try { lastState = await call({ t: 'state' }); } catch (e) { lastState = { health: null, jobs: {} }; }
+  // 방금 끝난 작업이 있으면 저장된 자막을 다시 읽는다
+  const doneSig = Object.entries(lastState.jobs || {}).filter(([, j]) => j.state === 'done').map(([id]) => id).join(',');
+  if (doneSig !== prevDone) { prevDone = doneSig; if (pageOk) await loadRec(); }
+  render();
+}
+
+async function saveRec() {
+  await chrome.storage.local.set({ ['sub:' + key]: rec });
+  await call({ t: 'changed', key });
+}
+
+async function init() {
+  settings = await LS.getSettings();
+  const forced = new URLSearchParams(location.search).get('tabId');   // 창으로 따로 열어 볼 때
+  if (forced) tab = await chrome.tabs.get(Number(forced));
+  else [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  pageOk = !!(tab && tab.url && /^https?:\/\//.test(tab.url));
+  key = pageOk ? LS.keyOf(tab.url) : '';
+  fill($('lang'), LS.LANGS, settings.lang);
+  fill($('tone'), LS.TONES, settings.tone);
+  fill($('tone2'), LS.TONES, settings.tone);
+  $('chkEnabled').checked = settings.enabled;
+  if (pageOk) await loadRec();
+  render();
+
+  $('btnStart').onclick = async () => {
+    showMsg('');
+    $('btnStart').disabled = true;
+    try {
+      await call({ t: 'start', tabId: tab.id, url: tab.url, title: tab.title || '', lang: $('lang').value, tone: $('tone').value, notes: $('notes').value.trim() });
+    } catch (e) { showMsg('시작하지 못했습니다: ' + e.message); }
+    refresh();
+  };
+  $('btnRedo').onclick = async () => {
+    showMsg('');
+    try { await call({ t: 'retranslate', key, tone: $('tone2').value, notes: $('notes2').value.trim() }); }
+    catch (e) { showMsg('시작하지 못했습니다: ' + e.message); }
+    refresh();
+  };
+  $('chkEnabled').onchange = async () => { settings = await LS.setSettings({ enabled: $('chkEnabled').checked }); };
+  document.querySelectorAll('.sync button').forEach((b) => {
+    b.onclick = async () => {
+      rec.offset = Math.round(((rec.offset || 0) + parseFloat(b.dataset.d)) * 10) / 10;
+      await saveRec(); render();
+    };
+  });
+  $('btnSmi').onclick = () => download(LS.fileName(rec.title) + '.smi', LS.toSmi(rec));
+  $('btnSrt').onclick = () => download(LS.fileName(rec.title) + '.srt', LS.toSrt(rec));
+  $('btnDelete').onclick = async () => {
+    if ($('btnDelete').dataset.armed !== '1') {       // 한 번 더 눌러야 지운다
+      $('btnDelete').dataset.armed = '1'; $('btnDelete').textContent = '정말 삭제';
+      setTimeout(() => { $('btnDelete').dataset.armed = ''; $('btnDelete').textContent = '삭제'; }, 3000);
+      return;
+    }
+    await call({ t: 'remove', key }); rec = null; render();
+  };
+  $('openOptions').onclick = (e) => { e.preventDefault(); chrome.runtime.openOptionsPage(); };
+
+  await refresh();
+  timer = setInterval(refresh, 1500);
+}
+
+init();

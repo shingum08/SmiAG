@@ -1,0 +1,856 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+자막 도우미 (PC 안에서만 동작)
+
+크롬 확장 프로그램이 영상 링크를 보내면
+  1) 링크에서 소리만 받아 오고 (yt-dlp)
+  2) 받아 적고 (faster-whisper)
+  3) 대본 전체를 보고 한국어로 번역해서 (Ollama 로컬 모델)
+시간이 붙은 자막을 돌려준다. 127.0.0.1 에서만 듣고, 확장 프로그램 요청만 받는다.
+"""
+import gc
+import glob
+import json
+import os
+import queue
+import re
+import shutil
+import site
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import numpy as np
+
+VERSION = "0.2.1"
+SR = 16000
+HERE = Path(__file__).resolve().parent
+
+DEFAULTS = {
+    "port": 8765,
+    # 받아쓰기
+    "whisper_model": "large-v3-turbo",   # 더 정확하게: "large-v3" (느림) / 가볍게: "medium", "small"
+    "whisper_device": "cuda",            # 그래픽카드가 안 잡히면 자동으로 cpu 로 내려감
+    "whisper_compute": "int8",           # GTX 16xx 계열은 float16 이 불안정해서 int8
+    "whisper_cpu_model": "small",
+    "beam_size": 5,
+    # 번역
+    "ollama_url": "http://127.0.0.1:11434",
+    "translate_model": "hf.co/mlabonne/gemma-3-4b-it-abliterated-v2-GGUF:Q4_K_M",
+    "translate_num_ctx": 4096,
+    "context_lines": 12,
+    "unload_between_stages": True,       # 6GB 카드: 받아쓰기와 번역이 메모리를 번갈아 쓴다
+    # 기타
+    "max_hours": 4,
+    "save_files": True,                  # helper/subs 폴더에 .smi / .srt 도 같이 저장
+    "keep_media": False,                 # 받아 온 소리 파일을 끝나고 남길지
+}
+
+LANG_NAMES = {
+    "ja": "일본어", "en": "영어", "es": "스페인어", "zh": "중국어", "fr": "프랑스어",
+    "de": "독일어", "pt": "포르투갈어", "it": "이탈리아어", "ru": "러시아어", "ko": "한국어",
+}
+
+
+def fmt_clock(sec):
+    sec = int(sec)
+    return f"{sec // 3600}:{sec // 60 % 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def log(*a):
+    print(time.strftime("[%H:%M:%S]"), *a, flush=True)
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    p = Path(os.environ.get("LIVESUB_CONFIG") or HERE / "config.json")
+    if p.exists():
+        try:
+            user = json.loads(p.read_text(encoding="utf-8"))
+            cfg.update({k: v for k, v in user.items() if not k.startswith("_")})
+        except Exception as e:
+            log("config.json 을 읽지 못해 기본값으로 갑니다:", e)
+    return cfg
+
+
+def setup_nvidia_dlls():
+    """윈도우: pip 로 깐 cuBLAS / cuDNN DLL 을 찾을 수 있게 경로에 넣는다."""
+    if os.name != "nt":
+        return
+    roots = set()
+    try:
+        roots.update(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        roots.add(site.getusersitepackages())
+    except Exception:
+        pass
+    for sp in roots:
+        for sub in ("bin", "lib"):
+            for d in glob.glob(os.path.join(sp, "nvidia", "*", sub)):
+                if os.path.isdir(d):
+                    os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+                    try:
+                        os.add_dll_directory(d)
+                    except Exception:
+                        pass
+
+
+def ffmpeg_exe():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return shutil.which("ffmpeg")
+
+
+# ───────────────────────── 받아쓰기 ─────────────────────────
+
+HALLUCINATIONS = [
+    "ご視聴ありがとうございました", "ご視聴ありがとうございます", "チャンネル登録", "最後までご視聴",
+    "字幕は", "字幕 by", "thanks for watching", "thank you for watching", "please subscribe",
+    "subtitles by", "amara.org", "gracias por ver", "suscríbete", "subtítulos realizados",
+]
+
+_JA_NOISE = re.compile(r"[ーｰ〜~…・、。，,．.！？!?\s　♡♥「」『』（）()]+")
+_JA_INTERJ = re.compile(
+    r"(?:[あぁアァ]+|[んンっッ]+|[はハ][あぁアァっッ]+|[うウ][っッぅゥ]+|[ふフ][ぅうっッ]+"
+    r"|[おオぉォ]{2,}|[ひヒ][ぃいっッ]+|[えエぇェ]{3,}っ*)+"
+)
+_LATIN_INTERJ = re.compile(
+    r"(?:\W|\b(?:a+h+|o+h+|u+h+|u+m+|m+h*m+|h+m+|ha+h*|o+o+h+|u+g+h+|a+y+|e+h+|a+a+)\b)+", re.I
+)
+
+
+def is_interjection(text, lang):
+    t = (text or "").strip()
+    if not t:
+        return True
+    if lang in ("ja", "zh", "ko"):
+        core = _JA_NOISE.sub("", t)
+        return (not core) or _JA_INTERJ.fullmatch(core) is not None
+    return _LATIN_INTERJ.fullmatch(t) is not None
+
+
+def looks_hallucinated(text):
+    t = (text or "").strip().lower()
+    if not t:
+        return True
+    if any(h in t for h in HALLUCINATIONS):
+        return True
+    return False
+
+
+def collapse_repeats(text):
+    """같은 말이 끝없이 되풀이되면 세 번으로 줄인다 (받아쓰기가 헛도는 경우)."""
+    return re.sub(r"(.{1,10}?)\1{4,}", r"\1\1\1", text)
+
+
+def split_words(words, lang, max_dur=7.0):
+    """긴 대사를 자막 한 줄 길이로 나눈다. words: [(start, end, text)]"""
+    max_chars = 42 if lang in ("ja", "zh", "ko") else 90
+    text = "".join(w[2] for w in words).strip()
+    dur = words[-1][1] - words[0][0]
+    if len(words) < 2 or (dur <= max_dur and len(text) <= max_chars):
+        return [words]
+    mid = (words[0][0] + words[-1][1]) / 2
+    best, best_score = None, None
+    for i in range(len(words) - 1):
+        w = words[i][2].rstrip()
+        gap = words[i + 1][0] - words[i][1]
+        punct = 2.0 if w[-1:] in "。？！?!." else (1.0 if w[-1:] in "、,，;:" else 0.0)
+        score = punct + min(gap, 1.0) * 2 - abs(words[i][1] - mid) / max(dur, 0.1) * 2
+        if best_score is None or score > best_score:
+            best, best_score = i, score
+    return split_words(words[: best + 1], lang, max_dur) + split_words(words[best + 1:], lang, max_dur)
+
+
+class Stt:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.model = None
+        self.device = None
+        self.name = None
+
+    def load(self):
+        if self.model is not None:
+            try:
+                if not self.model.model.model_is_loaded:
+                    self.model.model.load_model()
+            except Exception:
+                pass
+            return
+        from faster_whisper import WhisperModel
+        c = self.cfg
+        name, dev, ct = c["whisper_model"], c["whisper_device"], c["whisper_compute"]
+        log(f"받아쓰기 모델 준비: {name} ({dev}, {ct}) — 처음에는 내려받느라 몇 분 걸립니다")
+        try:
+            m = WhisperModel(name, device=dev, compute_type=ct)
+            # 그래픽카드 라이브러리가 없으면 여기서 드러난다
+            list(m.transcribe(np.zeros(SR, dtype=np.float32), language="en")[0])
+            self.model, self.device, self.name = m, dev, name
+        except Exception as e:
+            if dev == "cpu":
+                raise
+            log("그래픽카드로 받아쓰기를 못 켰습니다 →", str(e).splitlines()[0][:200])
+            log(f"CPU 로 내려갑니다 ({c['whisper_cpu_model']}). 느리고 덜 정확합니다. README 의 '그래픽카드가 안 잡힐 때' 참고.")
+            m = WhisperModel(c["whisper_cpu_model"], device="cpu", compute_type="int8")
+            self.model, self.device, self.name = m, "cpu", c["whisper_cpu_model"]
+        log(f"받아쓰기 준비 완료: {self.name} / {self.device}")
+
+    def unload(self):
+        if self.model is None or self.device != "cuda":
+            return
+        try:
+            self.model.model.unload_model()
+        except Exception as e:
+            log("받아쓰기 모델 내리기 실패(무시):", e)
+        gc.collect()
+
+    def speech_gaps(self, audio):
+        """말소리 사이 빈 구간 [(start, end)] (샘플 단위)."""
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+        ts = get_speech_timestamps(
+            audio, VadOptions(min_silence_duration_ms=250, speech_pad_ms=60))
+        gaps, prev = [], 0
+        for t in ts:
+            if t["start"] > prev:
+                gaps.append((prev, t["start"]))
+            prev = t["end"]
+        if prev < len(audio):
+            gaps.append((prev, len(audio)))
+        return gaps
+
+    def transcribe(self, audio, lang, should_stop=lambda: False, on_time=lambda s: None):
+        """audio: float32 16k. 돌려줌: ([(start_s, end_s, text)], 언어, 확률)"""
+        segs, info = self.model.transcribe(
+            audio,
+            language=lang,
+            beam_size=int(self.cfg["beam_size"]),
+            condition_on_previous_text=False,   # 소리만 나는 구간에서 같은 말을 되풀이하는 것을 막는다
+            vad_filter=True,
+            vad_parameters=dict(min_silence_duration_ms=400, speech_pad_ms=200),
+            word_timestamps=True,
+            hallucination_silence_threshold=2.0,
+            language_detection_segments=3,
+        )
+        use_lang = lang or info.language
+        out = []
+        for s in segs:
+            if should_stop():
+                break
+            on_time(s.end)
+            text = (s.text or "").strip()
+            if not text or looks_hallucinated(text):
+                continue
+            if s.no_speech_prob > 0.7 and s.avg_logprob < -0.5:
+                continue
+            if s.avg_logprob < -1.3:
+                continue
+            words = [(w.start, w.end, w.word) for w in (s.words or [])]
+            if not words:
+                out.append((s.start, s.end, collapse_repeats(text)))
+                continue
+            for part in split_words(words, use_lang):
+                t = collapse_repeats("".join(w[2] for w in part).strip())
+                if t:
+                    out.append((part[0][0], part[-1][1], t))
+        return out, info.language, info.language_probability
+
+
+# ───────────────────────── 번역 ─────────────────────────
+
+class OllamaError(Exception):
+    pass
+
+
+class Translator:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.url = cfg["ollama_url"].rstrip("/")
+        self.model = cfg["translate_model"]
+
+    def _post(self, path, body, timeout=180):
+        req = urllib.request.Request(
+            self.url + path, data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:300]
+            if e.code == 404:
+                raise OllamaError(f"번역 모델 '{self.model}' 이 없습니다. 명령 창에서: ollama pull {self.model}")
+            raise OllamaError(f"번역 프로그램 오류 {e.code}: {detail}")
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            raise OllamaError("번역 프로그램(Ollama)에 연결하지 못했습니다. Ollama 가 켜져 있는지 확인하세요.")
+
+    def check(self):
+        try:
+            with urllib.request.urlopen(self.url + "/api/tags", timeout=4) as r:
+                tags = json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return False, "Ollama 가 꺼져 있습니다"
+        names = [m.get("name", "") for m in tags.get("models", [])]
+        want = self.model if ":" in self.model else self.model + ":latest"
+        if want in names or self.model in names:
+            return True, "준비됨"
+        return False, f"모델이 없습니다 → ollama pull {self.model}"
+
+    def chat(self, messages, num_predict=140, temperature=0.3):
+        r = self._post("/api/chat", {
+            "model": self.model, "messages": messages, "stream": False, "keep_alive": "10m",
+            "options": {"temperature": temperature, "top_p": 0.9, "num_predict": num_predict,
+                        "num_ctx": int(self.cfg["translate_num_ctx"])},
+        })
+        return (r.get("message") or {}).get("content", "")
+
+    def unload(self):
+        try:
+            self._post("/api/generate", {"model": self.model, "keep_alive": 0}, timeout=20)
+        except Exception:
+            pass
+
+
+TONE_RULES = {
+    "auto": "원문의 말투를 그대로 따른다. 원문이 정중한 말(일본어 です・ます, 스페인어 usted 등)이면 "
+            "존댓말(해요체), 보통 말이면 반말로 옮긴다. 영어처럼 구분이 없는 말은 아래 '장면 메모'의 관계에 맞춘다.",
+    "banmal": "특별한 이유가 없으면 반말로 통일한다. 원문이 분명히 정중한 말일 때만 존댓말(해요체)을 쓴다.",
+    "jondaet": "특별한 이유가 없으면 존댓말(해요체)로 통일한다.",
+}
+
+
+def system_prompt(src_name, tone, scene, notes):
+    p = [
+        f"너는 영상 자막 번역가다. {src_name} 대사를 한국어 자막으로 옮긴다.",
+        "",
+        "규칙",
+        "- 번역문 한 줄만 출력한다. 설명, 따옴표, 원문, 괄호 주석을 붙이지 않는다.",
+        "- 자연스러운 한국어 구어체로, 자막답게 짧게 쓴다.",
+        "- 말투: " + TONE_RULES.get(tone, TONE_RULES["auto"]),
+        "- 같은 인물이 같은 상대에게 하는 말투는 앞에서 쓴 대로 유지한다. 이유 없이 반말과 존댓말을 섞지 않는다.",
+        "- 원문은 소리를 받아 적은 것이라 틀린 글자가 있을 수 있다. 앞뒤 흐름에 맞게 뜻을 잡는다.",
+        "- 뜻을 빼거나 바꾸거나 순화하지 않는다.",
+        "- '다음 대사'는 흐름을 보라고 주는 것이다. 번역하지 않는다.",
+    ]
+    if scene:
+        p += ["", "장면 메모(대본 전체를 보고 정리한 것)", scene]
+    if notes:
+        p += ["", "사용자가 준 메모(이것을 가장 우선한다)", notes]
+    return "\n".join(p)
+
+
+def clean_line(out, src):
+    t = (out or "").strip()
+    if not t:
+        return ""
+    t = [ln.strip() for ln in t.splitlines() if ln.strip()][0]
+    t = re.sub(r"^(번역|한국어|자막|대사)\s*[:：]\s*", "", t)
+    t = t.strip().strip("\"'“”‘’「」『』")
+    if len(t) > max(60, len(src) * 5):   # 설명을 늘어놓은 경우
+        t = t[: max(60, len(src) * 5)]
+    return t.strip()
+
+
+def make_scene_note(tr, src_name, lines):
+    if len(lines) < 6:
+        return ""
+    # 대본 처음부터 끝까지 고르게 뽑는다 (글자 수 3200 안쪽)
+    chars = sum(len(ln) + 1 for ln in lines)
+    step = max(1, -(-chars // 3200))
+    sample = lines[::step]
+    user = (
+        f"아래는 영상에서 받아 적은 {src_name} 대사다(일부 발췌, 받아쓰기 오류 있음).\n\n"
+        + "\n".join(sample)
+        + "\n\n한국어로 3줄 이내로 정리해라.\n1) 어떤 상황인지\n2) 등장인물과 서로의 관계\n"
+          "3) 한국어 자막에서 누가 누구에게 반말/존댓말을 쓰면 자연스러운지\n추측이 어려운 항목은 '불명'이라고 쓴다."
+    )
+    out = tr.chat([
+        {"role": "system", "content": "너는 영상 대본을 읽고 번역 방침을 정리하는 편집자다."},
+        {"role": "user", "content": user},
+    ], num_predict=260, temperature=0.2)
+    return out.strip()[:600]
+
+
+def translate_cues(tr, cues, opts, progress, should_stop):
+    """cues: [{s,e,src,lang}] → ko 를 채운다. 돌려줌: (장면 메모, 경고)"""
+    todo = [c for c in cues if c.get("src")]
+    if not todo:
+        return "", ""
+    lang = max(set(c.get("lang") or "" for c in todo), key=[c.get("lang") or "" for c in todo].count)
+    src_name = LANG_NAMES.get(lang, "외국어")
+    if lang == "ko":
+        for c in todo:
+            c["ko"] = c["src"]
+        return "", ""
+    progress(0, len(todo), "장면 파악 중")
+    scene = make_scene_note(tr, src_name, [c["src"] for c in todo])
+    sysmsg = {"role": "system", "content": system_prompt(src_name, opts.get("tone", "auto"), scene,
+                                                         (opts.get("notes") or "").strip()[:800])}
+    k = int(tr.cfg["context_lines"])
+    hist = []
+    for i, c in enumerate(todo):
+        if should_stop():
+            break
+        user = "대사: " + c["src"]
+        nxt = [n["src"] for n in todo[i + 1: i + 3]]
+        if nxt:
+            user += "\n다음 대사: " + " / ".join(nxt)
+        msgs = [sysmsg]
+        for u, a in hist:
+            msgs.append({"role": "user", "content": u})
+            msgs.append({"role": "assistant", "content": a})
+        msgs.append({"role": "user", "content": user})
+        ko = clean_line(tr.chat(msgs), c["src"])
+        c["ko"] = ko or c["src"]
+        hist.append(("대사: " + c["src"], c["ko"]))
+        if len(hist) > 2 * k:          # 한꺼번에 잘라서 앞부분 재사용(속도)
+            hist = hist[-k:]
+        if i % 3 == 0 or i == len(todo) - 1:
+            progress(i + 1, len(todo), "번역 중")
+    return scene, ""
+
+
+# ───────────────────────── 소리 받아 오기 ─────────────────────────
+
+class JobError(Exception):
+    pass
+
+
+def download_audio(cands, referer, workdir, on_pct, should_stop):
+    """후보 링크를 차례로 시도해서 소리가 들어 있는 파일 하나를 받는다."""
+    import yt_dlp
+
+    def hook(d):
+        if should_stop():
+            raise yt_dlp.utils.DownloadCancelled("cancelled")
+        if d.get("status") == "downloading":
+            tot = d.get("total_bytes") or d.get("total_bytes_estimate")
+            if tot:
+                on_pct(min(99, d.get("downloaded_bytes", 0) * 100 / tot))
+            elif d.get("fragment_count"):
+                on_pct(min(99, d.get("fragment_index", 0) * 100 / d["fragment_count"]))
+
+    last = None
+    for i, url in enumerate(cands):
+        out = os.path.join(workdir, f"m{i}")
+        os.makedirs(out, exist_ok=True)
+        opts = {
+            "format": "bestaudio/worst*[acodec!=none]/worst/best",
+            "outtmpl": os.path.join(out, "media.%(ext)s"),
+            "noplaylist": True, "quiet": True, "no_warnings": True, "noprogress": True,
+            "retries": 3, "fragment_retries": 5, "concurrent_fragment_downloads": 4,
+            "progress_hooks": [hook], "overwrites": True,
+        }
+        ff = ffmpeg_exe()
+        if ff:
+            opts["ffmpeg_location"] = ff
+        if referer and url != referer:
+            opts["http_headers"] = {"Referer": referer}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            files = [f for f in glob.glob(os.path.join(out, "media.*")) if not f.endswith(".part")]
+            if files:
+                return max(files, key=os.path.getsize), (info or {}).get("title") or ""
+            last = "파일이 만들어지지 않았습니다"
+        except yt_dlp.utils.DownloadCancelled:
+            raise JobError("취소됨")
+        except Exception as e:
+            last = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).replace("ERROR: ", "")[:200]
+            log(f"  받기 실패({i + 1}/{len(cands)}): {last}")
+    raise JobError("이 링크에서는 소리를 받아 오지 못했습니다. (" + (last or "알 수 없음") + ")")
+
+
+def decode_to_pcm(path, workdir, max_hours):
+    ff = ffmpeg_exe()
+    if not ff:
+        raise JobError("ffmpeg 을 찾지 못했습니다. install.bat 을 다시 실행해 주세요.")
+    raw = os.path.join(workdir, "audio.raw")
+    cmd = [ff, "-nostdin", "-loglevel", "error", "-y", "-i", path, "-vn", "-ac", "1", "-ar", str(SR),
+           "-t", str(int(max_hours * 3600)), "-f", "s16le", raw]
+    r = subprocess.run(cmd, capture_output=True)
+    if r.returncode != 0 or not os.path.exists(raw) or os.path.getsize(raw) < SR:
+        raise JobError("받은 파일에서 소리를 꺼내지 못했습니다. " + r.stderr.decode("utf-8", "replace")[-200:])
+    return np.memmap(raw, dtype=np.int16, mode="r")
+
+
+# ───────────────────────── 자막 다듬기 · 파일 ─────────────────────────
+
+def tidy_cues(cues):
+    cues = sorted(cues, key=lambda c: c["s"])
+    for i, c in enumerate(cues):
+        nxt = cues[i + 1]["s"] if i + 1 < len(cues) else c["e"] + 10
+        c["e"] = max(c["e"], min(c["s"] + 1.2, nxt - 0.05))   # 너무 빨리 사라지지 않게
+        if c["e"] > nxt - 0.02 and nxt - 0.02 > c["s"] + 0.3:
+            c["e"] = nxt - 0.02                              # 다음 대사와 겹치지 않게
+        c["s"], c["e"] = round(c["s"], 2), round(c["e"], 2)
+    return cues
+
+
+def to_smi(cues, title=""):
+    esc = lambda t: (t or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    out = ["<SAMI>", "<HEAD>", f"<TITLE>{esc(title)}</TITLE>", '<STYLE TYPE="text/css">', "<!--",
+           "P { margin-left:8pt; margin-right:8pt; margin-bottom:2pt; margin-top:2pt; text-align:center; "
+           "font-size:20pt; font-family:'Malgun Gothic', sans-serif; font-weight:bold; color:white; }",
+           ".KRCC { Name:한국어; lang:ko-KR; SAMIType:CC; }", "-->", "</STYLE>", "</HEAD>", "<BODY>"]
+    for c in cues:
+        out.append(f"<SYNC Start={int(c['s'] * 1000)}><P Class=KRCC>{esc(c.get('ko') or c.get('src'))}")
+        out.append(f"<SYNC Start={int(c['e'] * 1000)}><P Class=KRCC>&nbsp;")
+    out += ["</BODY>", "</SAMI>"]
+    return "\r\n".join(out)
+
+
+def to_srt(cues):
+    def ts(x):
+        ms = int(round(x * 1000))
+        return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+    out = []
+    for i, c in enumerate(cues, 1):
+        out += [str(i), f"{ts(c['s'])} --> {ts(c['e'])}", c.get("ko") or c.get("src") or "", ""]
+    return "\r\n".join(out)
+
+
+def safe_name(title):
+    t = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", title or "").strip()
+    t = re.sub(r"\s+", " ", t)[:80].strip(" .")
+    return t or "subtitle"
+
+
+# ───────────────────────── 작업 ─────────────────────────
+
+class Job:
+    def __init__(self, kind, payload):
+        self.id = uuid.uuid4().hex[:12]
+        self.kind = kind                 # "link" | "retranslate"
+        self.p = payload
+        self.state = "queued"            # queued download stt translate done error cancelled
+        self.pct = 0.0
+        self.text = "차례를 기다리는 중"
+        self.result = None
+        self.cancel = False
+        self.created = time.time()
+
+    def set(self, state=None, pct=None, text=None):
+        if state:
+            self.state = state
+        if pct is not None:
+            self.pct = round(float(pct), 1)
+        if text is not None:
+            self.text = text
+
+    def view(self, with_result=True):
+        d = {"id": self.id, "kind": self.kind, "state": self.state, "pct": self.pct, "text": self.text,
+             "url": self.p.get("url", ""), "title": self.p.get("title", "")}
+        if with_result and self.state == "done":
+            d["result"] = self.result
+        return d
+
+
+class Engine:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.stt = Stt(cfg)
+        self.tr = Translator(cfg)
+        self.jobs = {}
+        self.q = queue.Queue()
+        self.lock = threading.Lock()
+        threading.Thread(target=self._worker, daemon=True).start()
+
+    def submit(self, kind, payload):
+        job = Job(kind, payload)
+        with self.lock:
+            # 끝난 지 오래된 작업 정리
+            for k in [k for k, j in self.jobs.items()
+                      if j.state in ("done", "error", "cancelled") and time.time() - j.created > 6 * 3600]:
+                del self.jobs[k]
+            self.jobs[job.id] = job
+        self.q.put(job)
+        return job
+
+    def _worker(self):
+        while True:
+            job = self.q.get()
+            if job.cancel:
+                job.set("cancelled", text="취소됨")
+                continue
+            log(f"작업 시작 [{job.kind}] {job.p.get('title') or job.p.get('url', '')}")
+            t0 = time.time()
+            try:
+                if job.kind == "link":
+                    self._run_link(job)
+                else:
+                    self._run_retranslate(job)
+                if job.cancel:
+                    job.set("cancelled", text="취소됨")
+                else:
+                    n = len(job.result["cues"])
+                    job.set("done", 100, f"완료 — 자막 {n}줄")
+                    log(f"작업 완료: {n}줄, {time.time() - t0:.0f}초")
+            except JobError as e:
+                job.set("error", text=str(e))
+                log("작업 실패:", e)
+            except Exception as e:
+                traceback.print_exc()
+                job.set("error", text="오류: " + str(e)[:200])
+
+    # 받아쓰기: 긴 소리를 10분쯤씩, 말이 끊기는 곳에서 잘라 넣는다
+    def _stt_all(self, job, pcm, lang):
+        total = len(pcm)
+        block, search = 600 * SR, 20 * SR
+        pos, cues = 0, []
+        fixed = None if lang in (None, "", "auto") else lang
+        while pos < total and not job.cancel:
+            end = min(total, pos + block)
+            if end < total:
+                win = np.asarray(pcm[end - search:end], dtype=np.float32) / 32768.0
+                gaps = self.stt.speech_gaps(win)
+                if gaps:
+                    g = max(gaps, key=lambda g: g[1] - g[0])
+                    end = end - search + (g[0] + g[1]) // 2
+            audio = np.asarray(pcm[pos:end], dtype=np.float32) / 32768.0
+            base = pos / SR
+
+            def on_time(s, base=base):
+                job.set(pct=min(99.0, (base + s) * SR * 100 / total),
+                        text=f"받아쓰는 중 — {fmt_clock(base + s)} / {fmt_clock(total / SR)}")
+            segs, dl, dp = self.stt.transcribe(audio, fixed, lambda: job.cancel, on_time)
+            if fixed is None and segs and dp >= 0.5:
+                fixed = dl                      # 한 번 정해지면 끝까지 같은 언어로
+                log(f"  언어 감지: {dl} ({dp:.2f})")
+            use = fixed or dl
+            for s, e, t in segs:
+                cues.append({"s": base + s, "e": base + e, "src": t, "lang": use})
+            del audio
+            pos = end
+        return cues
+
+    def _translate(self, job, cues, opts):
+        keep = []
+        for c in cues:
+            if opts.get("skip_interj", True) and is_interjection(c["src"], c.get("lang")):
+                continue
+            keep.append(c)
+        warn = ""
+        try:
+            def prog(done, tot, text):
+                job.set("translate", done * 100 / max(tot, 1), f"{text} — {done}/{tot}")
+            scene, _ = translate_cues(self.tr, keep, opts, prog, lambda: job.cancel)
+        except OllamaError as e:
+            scene, warn = "", str(e) + " 원문만 저장했습니다. 고친 뒤 '번역 다시 하기'를 누르세요."
+            log("번역 실패:", e)
+            for c in keep:
+                c.setdefault("ko", "")
+        for c in keep:
+            c.setdefault("ko", "")
+        return tidy_cues(keep), scene, warn
+
+    def _finish(self, job, cues, scene, warn, dur):
+        title = job.p.get("title") or ""
+        job.result = {"cues": cues, "note": scene, "warn": warn, "dur": round(dur, 2), "title": title,
+                      "translator": self.tr.model, "stt": self.stt.name or ""}
+        if self.cfg.get("save_files") and cues and not job.cancel:
+            try:
+                d = HERE / "subs"
+                d.mkdir(exist_ok=True)
+                name = safe_name(title)
+                (d / (name + ".smi")).write_text(to_smi(cues, title), encoding="utf-8-sig")
+                (d / (name + ".srt")).write_text(to_srt(cues), encoding="utf-8-sig")
+            except Exception as e:
+                log("파일 저장 실패(무시):", e)
+
+    def _run_link(self, job):
+        p = job.p
+        cands = []
+        for u in [p.get("url")] + list(p.get("candidates") or []):
+            if isinstance(u, str) and re.match(r"^https?://", u) and u not in cands:
+                cands.append(u)
+        if not cands:
+            raise JobError("링크가 없습니다.")
+        work = tempfile.mkdtemp(prefix="livesub_")
+        pcm = None
+        try:
+            job.set("download", 0, "소리 받아 오는 중")
+            path, dl_title = download_audio(cands[:6], p.get("url"), work,
+                                            lambda x: job.set(pct=x), lambda: job.cancel)
+            if not p.get("title"):
+                p["title"] = dl_title
+            job.set("download", 100, "소리 꺼내는 중")
+            pcm = decode_to_pcm(path, work, float(self.cfg["max_hours"]))
+            dur = len(pcm) / SR
+            log(f"  길이 {dur / 60:.1f}분")
+            if job.cancel:
+                return
+            job.set("stt", 0, "받아쓰기 준비 중")
+            if self.cfg["unload_between_stages"]:
+                self.tr.unload()
+            self.stt.load()
+            cues = self._stt_all(job, pcm, p.get("lang"))
+            pcm = None
+            if job.cancel:
+                return
+            log(f"  받아쓰기 {len(cues)}줄")
+            if self.cfg["unload_between_stages"]:
+                self.stt.unload()
+            job.set("translate", 0, "번역 준비 중")
+            cues, scene, warn = self._translate(job, cues, p)
+            self._finish(job, cues, scene, warn, dur)
+        finally:
+            if self.cfg["unload_between_stages"]:
+                self.tr.unload()
+            pcm = None
+            gc.collect()                 # 윈도우: 파일을 놓아야 지울 수 있다
+            if not self.cfg.get("keep_media"):
+                shutil.rmtree(work, ignore_errors=True)
+
+    def _run_retranslate(self, job):
+        p = job.p
+        cues = []
+        for c in p.get("cues") or []:
+            try:
+                cues.append({"s": float(c["s"]), "e": float(c["e"]), "src": str(c["src"]),
+                             "lang": str(c.get("lang") or p.get("lang") or "")})
+            except Exception:
+                continue
+        if not cues:
+            raise JobError("다시 번역할 원문이 없습니다.")
+        if self.cfg["unload_between_stages"]:
+            self.stt.unload()
+        job.set("translate", 0, "번역 준비 중")
+        try:
+            out, scene, warn = self._translate(job, cues, p)
+        finally:
+            if self.cfg["unload_between_stages"]:
+                self.tr.unload()
+        self._finish(job, out, scene, warn, float(p.get("dur") or 0))
+
+
+# ───────────────────────── HTTP ─────────────────────────
+
+ENGINE = None
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "LiveSub/" + VERSION
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if code >= 400:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionError):
+            pass
+
+    def _allowed(self):
+        # 이 PC 의 확장 프로그램만 받는다 (웹 페이지가 몰래 부르는 것을 막는다)
+        host = (self.headers.get("Host") or "").split(":")[0]
+        if host not in ("127.0.0.1", "localhost"):
+            return False
+        origin = self.headers.get("Origin") or ""
+        if self.command == "GET":
+            return origin == "" or origin.startswith("chrome-extension://")
+        return origin.startswith("chrome-extension://")
+
+    def do_GET(self):
+        if not self._allowed():
+            return self._send(403, {"error": "forbidden"})
+        if self.path == "/health":
+            ok, msg = ENGINE.tr.check()
+            return self._send(200, {
+                "ok": True, "version": VERSION,
+                "stt": {"model": ENGINE.stt.name or ENGINE.cfg["whisper_model"],
+                        "device": ENGINE.stt.device or "", "ready": ENGINE.stt.model is not None},
+                "translator": {"model": ENGINE.tr.model, "ok": ok, "msg": msg},
+                "jobs": [j.view(False) for j in ENGINE.jobs.values()
+                         if j.state not in ("done", "error", "cancelled")],
+            })
+        m = re.fullmatch(r"/jobs/([0-9a-f]{12})", self.path)
+        if m:
+            job = ENGINE.jobs.get(m.group(1))
+            if not job:
+                return self._send(404, {"error": "작업을 찾지 못했습니다 (도우미를 다시 켰나요?)"})
+            return self._send(200, job.view())
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._allowed():
+            return self._send(403, {"error": "forbidden"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 32 * 1024 * 1024:
+                return self._send(413, {"error": "too large"})
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except Exception:
+            return self._send(400, {"error": "bad json"})
+        if self.path == "/jobs":
+            if not re.match(r"^https?://", str(body.get("url") or "")):
+                return self._send(400, {"error": "링크가 올바르지 않습니다"})
+            return self._send(200, ENGINE.submit("link", body).view())
+        if self.path == "/retranslate":
+            return self._send(200, ENGINE.submit("retranslate", body).view())
+        m = re.fullmatch(r"/jobs/([0-9a-f]{12})/cancel", self.path)
+        if m:
+            job = ENGINE.jobs.get(m.group(1))
+            if job:
+                job.cancel = True
+                if job.state == "queued":
+                    job.set("cancelled", text="취소됨")
+            return self._send(200, {"ok": True})
+        self._send(404, {"error": "not found"})
+
+
+def main():
+    global ENGINE
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    cfg = load_config()
+    setup_nvidia_dlls()
+    ENGINE = Engine(cfg)
+    print("=" * 56)
+    print(f" 자막 도우미 {VERSION}")
+    print("=" * 56)
+    if "--no-preload" not in sys.argv:
+        try:
+            ENGINE.stt.load()
+            if cfg["unload_between_stages"]:
+                ENGINE.stt.unload()
+        except Exception as e:
+            log("받아쓰기 모델을 켜지 못했습니다:", e)
+    ok, msg = ENGINE.tr.check()
+    log(f"번역 모델 {cfg['translate_model']}: {msg}")
+    if not ffmpeg_exe():
+        log("ffmpeg 을 찾지 못했습니다 — install.bat 을 다시 실행해 주세요")
+    srv = ThreadingHTTPServer(("127.0.0.1", int(cfg["port"])), Handler)
+    srv.daemon_threads = True
+    log(f"준비 완료. 이 창을 켜 둔 채로 크롬에서 사용하세요. (http://127.0.0.1:{cfg['port']})")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n끝냅니다.")
+
+
+if __name__ == "__main__":
+    main()

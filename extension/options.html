@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>자막 도우미 설정</title>
+<link rel="stylesheet" href="ui.css">
+</head>
+<body class="page">
+  <h1>자막 도우미 설정</h1>
+  <p class="sub">바꾸면 바로 저장되고, 열려 있는 영상에도 바로 적용됩니다.</p>
+
+  <section>
+    <h2>자막 모양</h2>
+    <div class="field">
+      <div>자막 보이기</div>
+      <label class="check"><input type="checkbox" id="enabled"> 켜기</label>
+    </div>
+    <div class="field">
+      <div>글자 크기<small>영상 크기에 맞춰 함께 커지고 작아집니다</small></div>
+      <select id="size">
+        <option value="s">작게</option><option value="m">보통</option><option value="l">크게</option><option value="xl">아주 크게</option>
+      </select>
+    </div>
+    <div class="field">
+      <div>자막 높이<small>영상 아래쪽에서 얼마나 띄울지 (%). 재생 막대에 가리면 올리세요</small></div>
+      <input type="number" id="pos" min="0" max="90" step="1">
+    </div>
+    <div class="field">
+      <div>원문 함께 표시<small>번역 아래에 받아 적은 원문을 작게 보여 줍니다</small></div>
+      <label class="check"><input type="checkbox" id="showSrc"> 켜기</label>
+    </div>
+  </section>
+
+  <section>
+    <h2>자막 만들 때 기본값</h2>
+    <div class="field">
+      <div>원어<small>한 언어만 보신다면 정해 두는 편이 정확합니다</small></div>
+      <select id="lang"></select>
+    </div>
+    <div class="field">
+      <div>말투</div>
+      <select id="tone"></select>
+    </div>
+    <div class="field">
+      <div>감탄사만 있는 줄 숨기기<small>"아", "음" 같은 소리만 있는 줄은 자막으로 만들지 않습니다</small></div>
+      <label class="check"><input type="checkbox" id="skipInterj"> 켜기</label>
+    </div>
+  </section>
+
+  <section>
+    <h2>저장된 자막</h2>
+    <ul id="list" class="list"></ul>
+    <div id="empty" class="empty" hidden>아직 만든 자막이 없습니다.</div>
+  </section>
+
+  <script src="common.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>
