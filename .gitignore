@@ -1,6 +1,7 @@
 # 내 PC에만 남는 것
 helper/venv/
 helper/subs/
+helper/cache/
 __pycache__/
 *.pyc
 *.zip

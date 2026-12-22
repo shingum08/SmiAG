@@ -27,6 +27,20 @@
       <div class="row end"><button id="btnCancel" class="ghost">취소</button></div>
     </div>
 
+    <!-- 재생하면서 받아 적는 중 -->
+    <div id="vCap" hidden>
+      <div class="bar"><i id="capBar"></i></div>
+      <div id="capText" class="sub"></div>
+      <div id="capWarn" class="note warn" hidden></div>
+      <div class="row">
+        <label class="switch"><input type="checkbox" id="chkListen"> 소리 듣기</label>
+        <span class="grow"></span>
+        <button id="btnCapCancel" class="ghost">취소</button>
+        <button id="btnCapEnd" class="primary">여기까지로 만들기</button>
+      </div>
+      <p class="sub">영상이 끝나면 자동으로 자막을 만듭니다. 다른 탭을 쓰셔도 되지만, 이 탭은 닫지 마세요.</p>
+    </div>
+
     <!-- 저장된 자막이 있을 때 -->
     <div id="vRec" hidden>
       <div class="row between">
@@ -66,7 +80,9 @@
       </div>
       <textarea id="notes" rows="3" placeholder="(선택) 인물 관계나 말투 메모. 예: 두 사람은 연인, 서로 반말"></textarea>
       <div class="row end"><button id="btnStart" class="primary">이 영상 자막 만들기</button></div>
-      <p class="sub">끝까지 재생할 필요는 없습니다. 실패하면 본 영상을 몇 초 재생한 뒤 다시 눌러 보세요. 만드는 동안 다른 영상 페이지에서도 눌러 줄 세울 수 있습니다.</p>
+      <p class="sub">위 버튼은 재생 없이 링크에서 소리를 받습니다. 안 되는 사이트에서는 아래 버튼을 쓰세요.</p>
+      <div class="row end"><button id="btnCap">재생하면서 받아 적기</button></div>
+      <p class="sub">영상을 처음으로 돌려 재생한 뒤 누르세요. 끝까지 재생해야 하고, 1.5배속까지는 괜찮습니다.</p>
     </div>
 
     <div id="vNoPage" class="sub" hidden>이 탭은 자막을 만들 수 없는 페이지입니다.</div>

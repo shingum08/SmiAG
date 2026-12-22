@@ -46,19 +46,32 @@ function render() {
   const jobs = Object.entries(st.jobs || {}).map(([id, j]) => Object.assign({ id }, j));
   const mine = jobs.filter((j) => j.key === key).sort((a, b) => b.started - a.started)[0];
   const running = mine && ACTIVE.includes(mine.state);
+  const cap = st.rec && pageOk && st.rec.tabId === tab.id ? st.rec : null;
 
   $('pageTitle').textContent = pageOk ? (tab.title || tab.url) : '';
   $('vNoPage').hidden = pageOk;
-  $('vJob').hidden = !(pageOk && running);
-  $('vRec').hidden = !(pageOk && !running && rec);
-  $('vNew').hidden = !(pageOk && !running && !rec);
+  $('vCap').hidden = !cap;
+  $('vJob').hidden = !(pageOk && running && !cap);
+  $('vRec').hidden = !(pageOk && !running && rec && !cap);
+  $('vNew').hidden = !(pageOk && !running && !rec && !cap);
+  if (cap) {
+    showMsg('');
+    $('capBar').style.width = (cap.dur ? Math.min(100, (cap.vt || 0) * 100 / cap.dur) : 0) + '%';
+    $('capText').textContent = (cap.playing ? '받아 적는 중' : '재생을 기다리는 중') + ' · ' + LS.clock(cap.vt) + ' / ' + LS.clock(cap.dur) + (cap.rate && cap.rate !== 1 ? ' · ' + cap.rate + '배속' : '');
+    $('chkListen').checked = !!cap.listen;
+    const w = !h || cap.fail > 2 ? '도우미와 연결이 끊겼습니다. start.bat 창을 확인해 주세요.'
+      : cap.mute ? '영상이 음소거 상태라 소리를 받지 못합니다. 영상의 음소거를 풀고, 조용히 하려면 아래 "소리 듣기"를 끄세요.'
+      : cap.silent ? '20초 넘게 소리가 없습니다. 영상 소리가 켜져 있는지 확인해 주세요.'
+      : cap.rate > 1.5 ? '1.5배속보다 빠르면 받아쓰기가 많이 틀립니다.' : '';
+    $('capWarn').hidden = !w; $('capWarn').textContent = w;
+  }
 
   if (running) {
     $('jobBar').style.width = (mine.state === 'queued' ? 0 : mine.pct) + '%';
     $('jobText').textContent = (STAGE[mine.state] || '') + ' · ' + (mine.offline ? '도우미 연결이 끊겼습니다. 다시 켜면 이어서 확인합니다.' : (mine.text || ''));
     $('btnCancel').onclick = async () => { await call({ t: 'cancel', id: mine.id }); refresh(); };
-  } else if (mine && (mine.state === 'error') && !rec) {
-    showMsg('만들지 못했습니다: ' + (mine.text || ''));
+  } else if (mine && (mine.state === 'error') && !rec && !cap) {
+    showMsg('만들지 못했습니다: ' + (mine.text || '') + (mine.kind === 'link' ? '\n\n→ 이 사이트에서는 "재생하면서 받아 적기"를 써 보세요.' : ''));
   }
 
   if (rec && !running) {
@@ -69,6 +82,7 @@ function render() {
   }
   $('btnStart').disabled = !h;
   $('btnRedo').disabled = !h;
+  $('btnCap').disabled = !h || !!st.rec;
 
   const others = jobs.filter((j) => j.key !== key && (ACTIVE.includes(j.state) || j.state === 'error'))
     .sort((a, b) => a.started - b.started);
@@ -125,6 +139,18 @@ async function init() {
     } catch (e) { showMsg('시작하지 못했습니다: ' + e.message); }
     refresh();
   };
+  $('btnCap').onclick = async () => {
+    showMsg('');
+    $('btnCap').disabled = true;
+    try {
+      const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
+      await call({ t: 'recStart', streamId, tabId: tab.id, url: tab.url, title: tab.title || '', lang: $('lang').value, tone: $('tone').value, notes: $('notes').value.trim(), listen: true });
+    } catch (e) { await refresh(); showMsg('시작하지 못했습니다: ' + e.message); return; }
+    refresh();
+  };
+  $('btnCapEnd').onclick = async () => { try { await call({ t: 'recEnd', make: true }); } catch (e) { showMsg(e.message); } refresh(); };
+  $('btnCapCancel').onclick = async () => { await call({ t: 'recEnd', make: false }).catch(() => {}); refresh(); };
+  $('chkListen').onchange = () => call({ t: 'recListen', on: $('chkListen').checked }).catch(() => {});
   $('btnRedo').onclick = async () => {
     showMsg('');
     try { await call({ t: 'retranslate', key, tone: $('tone2').value, notes: $('notes2').value.trim() }); }

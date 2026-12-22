@@ -171,12 +171,52 @@
     place();
   }
 
+  // ── 재생하면서 받아 적기: 지금 영상 시간을 녹음 쪽에 알린다 ──
+  let recId = null, recTimer = null;
+  function reportTime(ended) {
+    if (!recId || !video) return;
+    const playing = !video.paused && !video.seeking && video.readyState >= 3 && !video.ended;
+    send({ t: 'recTime', id: recId, wall: Date.now(), vt: video.currentTime, rate: video.playbackRate,
+      playing, dur: isFinite(video.duration) ? video.duration : 0, ended: !!ended,
+      mute: video.muted || video.volume === 0 });
+  }
+  const REC_EVENTS = ['play', 'playing', 'pause', 'waiting', 'seeking', 'seeked', 'ratechange', 'volumechange', 'timeupdate'];
+  const onRecEvent = (e) => { reportTime(false); if (e && e.type === 'pause') resumeSoon(); };
+  // 다른 창을 눌러서 저절로 멈춘 것이면 다시 재생한다. 사용자가 직접 멈춘 것은 그대로 둔다
+  let resumes = [];
+  function resumeSoon() {
+    const v = recVideo;
+    setTimeout(() => {
+      if (!recId || v !== recVideo || !v.paused || v.ended || v.seeking || document.hasFocus()) return;
+      const now = Date.now();
+      resumes = resumes.filter((t) => now - t < 30000);
+      if (resumes.length >= 8) return;            // 계속 멈추면 억지로 되풀이하지 않는다
+      resumes.push(now);
+      v.play().catch(() => {});
+    }, 400);
+  }
+  const onRecEnded = () => reportTime(true);
+  let recVideo = null;
+  function setRecording(id) {
+    clearInterval(recTimer); recTimer = null;
+    if (recVideo) { REC_EVENTS.forEach((k) => recVideo.removeEventListener(k, onRecEvent)); recVideo.removeEventListener('ended', onRecEnded); recVideo = null; }
+    recId = id;
+    if (!id || !video) return;
+    recVideo = video;
+    REC_EVENTS.forEach((k) => recVideo.addEventListener(k, onRecEvent));
+    recVideo.addEventListener('ended', onRecEnded);
+    recTimer = setInterval(() => reportTime(false), 500);
+    reportTime(false);
+  }
+
   // ── 느린 점검: 영상이 생겼는지, 바뀌었는지 ──
   async function tick() {
     if (!alive()) return stopAll();
     const v = pickVideo();
     if (!v) { if (video) { attach(null); matched = false; place(); if (host) host.style.display = 'none'; } lastSig = ''; return; }
+    const changed = v !== video;
     attach(v);
+    if (changed) setRecording(recId || ((await send({ t: 'recFor' })) || {}).id || null);
     const sig = location.href + '|' + (v.currentSrc || '') + '|' + Math.round(isFinite(v.duration) ? v.duration : 0) + '|' + Math.min(3, playlists.size);
     if (sig !== lastSig) {
       lastSig = sig;
@@ -194,6 +234,8 @@
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg && msg.t === 'subsUpdated') loadSubs();
+    if (msg && msg.t === 'recStart' && video) setRecording(msg.id);
+    if (msg && msg.t === 'recStop') setRecording(null);
   });
 
   chrome.storage.onChanged.addListener((ch, area) => {

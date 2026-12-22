@@ -11,6 +11,7 @@
 """
 import gc
 import glob
+import hashlib
 import json
 import os
 import queue
@@ -31,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SR = 16000
 HERE = Path(__file__).resolve().parent
 
@@ -55,6 +56,7 @@ DEFAULTS = {
     # 가진 영상 파일로 만들 때
     "file_lang": "auto",                 # ja / en / es ... 로 정해 두면 더 정확
     "file_tone": "auto",                 # auto / banmal / jondaet
+    "cache_transcripts": True,           # 받아쓴 글을 helper/cache 에 두고, 다시 만들 때 번역만 한다
     "file_srt": False,                   # .smi 와 함께 .srt 도 만들지
     "keep_media": False,                 # 받아 온 소리 파일을 끝나고 남길지
 }
@@ -160,9 +162,25 @@ def collapse_repeats(text):
     return re.sub(r"(.{1,10}?)\1{4,}", r"\1\1\1", text)
 
 
-def split_words(words, lang, max_dur=7.0):
+_JA_BREAK = re.compile(r"(けど|から|ので|のに|たら|れば|って|ては|では|には|とは|です|ます|ました|よね|[はがをにでねよなわ])$")
+
+
+def split_bonus(a, b, lang):
+    """a 와 b 사이가 끊어도 되는 자리인가 (점수). 단어 한가운데는 크게 깎는다."""
+    if a[-1:] in "。？！?!.":
+        return 4.0
+    if a[-1:] in "、,，;:":
+        return 2.5
+    if lang not in ("ja", "zh"):
+        return 0.0
+    if _HAN.match(b[:1] or " ") and _JA_BREAK.search(a[-3:]):
+        return 1.0
+    return -3.0
+
+
+def split_words(words, lang, max_dur=8.0):
     """긴 대사를 자막 한 줄 길이로 나눈다. words: [(start, end, text)]"""
-    max_chars = 42 if lang in ("ja", "zh", "ko") else 90
+    max_chars = 48 if lang in ("ja", "zh", "ko") else 90
     text = "".join(w[2] for w in words).strip()
     dur = words[-1][1] - words[0][0]
     if len(words) < 2 or (dur <= max_dur and len(text) <= max_chars):
@@ -170,12 +188,16 @@ def split_words(words, lang, max_dur=7.0):
     mid = (words[0][0] + words[-1][1]) / 2
     best, best_score = None, None
     for i in range(len(words) - 1):
-        w = words[i][2].rstrip()
         gap = words[i + 1][0] - words[i][1]
-        punct = 2.0 if w[-1:] in "。？！?!." else (1.0 if w[-1:] in "、,，;:" else 0.0)
-        score = punct + min(gap, 1.0) * 2 - abs(words[i][1] - mid) / max(dur, 0.1) * 2
+        left = "".join(w[2] for w in words[max(0, i - 3): i + 1]).rstrip()
+        bonus = split_bonus(left, words[i + 1][2].lstrip(), lang)
+        if gap >= 0.3:
+            bonus = max(bonus, 2.0)
+        score = bonus + min(gap, 1.0) * 2 - abs(words[i][1] - mid) / max(dur, 0.1) * 2
         if best_score is None or score > best_score:
             best, best_score = i, score
+    if best_score < -2 and dur <= max_dur * 1.6 and len(text) <= max_chars * 1.6:
+        return [words]                   # 마땅히 끊을 자리가 없으면 조금 길어도 그대로 둔다
     return split_words(words[: best + 1], lang, max_dur) + split_words(words[best + 1:], lang, max_dur)
 
 
@@ -363,11 +385,11 @@ TONE_RULES = {
     "banmal": "반말로 통일한다. 원문이 분명히 정중한 말일 때만 존댓말(~요)을 쓴다.",
     "jondaet": "모든 줄을 존댓말(~요)로 통일한다.",
 }
-BATCH = 8
+BATCH = 12
 _KANA = re.compile(r"[\u3041-\u3096\u30a1-\u30fa]")
 _HAN = re.compile(r"[\u4e00-\u9fff]")
 _HANGUL = re.compile(r"[가-힣]")
-_JA_POLITE = re.compile(r"(です|ます|ました|ません|ましょう|でしょう|ください|下さい|なさい(?!よ)|ございます|すみません)")
+_JA_POLITE = re.compile(r"(です|ます|ました|ません|ましょう|でしょう|ください|下さい|なさい(?!よ)|ございます|すみません|どうぞ)")
 
 
 def tone_tag(src, lang, tone):
@@ -417,12 +439,27 @@ def parse_numbered(out, n):
     return got
 
 
-def batch_prompt(src_name, lang, tone, scene, notes, prev, lines):
+def make_batches(cues):
+    """대사를 묶는다. 묶음이 차면, 되도록 말이 오래 끊긴 곳(장면이 바뀌는 곳)에서 나눈다."""
+    out, i = [], 0
+    while i < len(cues):
+        end = min(len(cues), i + BATCH)
+        if end < len(cues):
+            gaps = [(cues[j]["s"] - cues[j - 1]["e"], j) for j in range(i + BATCH // 2, end + 1)]
+            end = max(gaps)[1]
+        out.append((i, end))
+        i = end
+    return out
+
+
+def batch_prompt(src_name, lang, tone, scene, notes, prev, lines, nxt=()):
     p = [f"너는 영화 자막 번역가다. 아래 {src_name} 대사를 자연스러운 한국어 구어체 자막으로 번역해라.",
          "- 말투: " + TONE_RULES.get(tone, TONE_RULES["auto"])]
     if any(tone_tag(x, lang, tone) for x in lines):
         p.append("- 줄 앞의 (존댓말), (반말)은 원문의 말투다. 그대로 따르고, 표시는 출력하지 않는다.")
-    p += ["- 소리를 받아 적은 글이라 틀린 글자가 있을 수 있다. 앞뒤 흐름으로 뜻을 잡는다.",
+    p += ["- 먼저 앞뒤 대사를 이어서 읽고 누가 누구에게 무슨 말을 하는지 파악한 뒤 옮긴다. 묻는 말과 대답이 서로 맞아야 한다.",
+          "- 한 문장이 여러 줄로 나뉘어 있으면 이어지는 문장으로 옮긴다.",
+          "- 소리를 받아 적은 글이라 소리가 비슷한 다른 말로 잘못 적힌 곳이 있다. 흐름에 안 맞으면 원래 했을 말로 고쳐 옮긴다.",
           "- 뜻을 빼거나 순화하지 않는다.",
           "- 번호마다 한 줄씩, 같은 번호를 붙여 한국어 번역만 출력한다. 원문이나 설명은 쓰지 않는다."]
     if notes:
@@ -432,6 +469,8 @@ def batch_prompt(src_name, lang, tone, scene, notes, prev, lines):
     if prev:
         p += ["", "[앞 대사와 번역 — 참고만]"] + [f"{a} → {b}" for a, b in prev]
     p += ["", "[번역할 대사]"] + [f"{i + 1}. {tone_tag(x, lang, tone)}{x}" for i, x in enumerate(lines)]
+    if nxt:
+        p += ["", "[다음 대사 — 참고만, 번역하지 않음]"] + list(nxt)
     return [{"role": "user", "content": "\n".join(p)}]
 
 
@@ -468,12 +507,13 @@ def translate_cues(tr, cues, opts, progress, should_stop):
     scene = make_scene_note(tr, src_name, [c["src"] for c in todo])
     k = max(2, min(12, int(tr.cfg["context_lines"])))
     prev, failed = [], 0
-    for i in range(0, len(todo), BATCH):
+    for i, end in make_batches(todo):
         if should_stop():
             break
-        part = todo[i: i + BATCH]
+        part = todo[i: end]
         lines = [c["src"] for c in part]
-        got = parse_numbered(tr.chat(batch_prompt(src_name, lang, tone, scene, notes, prev[-k:], lines),
+        got = parse_numbered(tr.chat(batch_prompt(src_name, lang, tone, scene, notes, prev[-k:], lines,
+                                                  [c["src"] for c in todo[end: end + 3]]),
                                      num_predict=80 * len(lines)), len(lines))
         for j, c in enumerate(part):
             ko = got.get(j, "")
@@ -490,7 +530,7 @@ def translate_cues(tr, cues, opts, progress, should_stop):
             else:
                 c["ko"] = ""
                 failed += 1
-        progress(min(i + BATCH, len(todo)), len(todo), "번역 중")
+        progress(end, len(todo), "번역 중")
     warn = ""
     if failed:
         log(f"  번역하지 못한 줄 {failed}/{len(todo)}")
@@ -678,12 +718,54 @@ class Job:
         return d
 
 
+class Recording:
+    """재생하면서 받는 소리. 블록마다 그때의 영상 시간을 함께 적어 둔다."""
+    BLOCK = 4096
+
+    def __init__(self, payload):
+        self.id = uuid.uuid4().hex[:12]
+        self.p = payload
+        self.dir = tempfile.mkdtemp(prefix="livesub_")
+        self.path = os.path.join(self.dir, "rec.raw")
+        self.f = open(self.path, "wb")
+        self.times = []                  # (영상 시간, 재생 속도)
+        self.last = time.time()
+        self.lock = threading.Lock()
+
+    def add(self, times, pcm):
+        with self.lock:
+            if self.f.closed or len(pcm) != len(times) * self.BLOCK * 2:
+                return False
+            self.f.write(pcm)
+            self.times += times
+            self.last = time.time()
+            return True
+
+    def close(self):
+        with self.lock:
+            self.f.close()
+
+    def runs(self):
+        """이어서 재생된 구간들 [(첫 블록, 끝 블록)]. 건너뛰거나 속도를 바꾸면 끊는다."""
+        out, a = [], 0
+        for i in range(1, len(self.times) + 1):
+            if i < len(self.times):
+                (t0, r0), (t1, r1) = self.times[i - 1], self.times[i]
+                if r0 == r1 and abs(t1 - t0 - self.BLOCK / SR * r1) < 0.7:
+                    continue
+            if i - a >= 4:               # 1초도 안 되는 조각은 버린다
+                out.append((a, i))
+            a = i
+        return out
+
+
 class Engine:
     def __init__(self, cfg):
         self.cfg = cfg
         self.stt = Stt(cfg)
         self.tr = Translator(cfg)
         self.jobs = {}
+        self.recs = {}
         self.q = queue.Queue()
         self.lock = threading.Lock()
         threading.Thread(target=self._worker, daemon=True).start()
@@ -710,6 +792,8 @@ class Engine:
             try:
                 if job.kind == "link":
                     self._run_link(job)
+                elif job.kind == "rec":
+                    self._run_rec(job)
                 elif job.kind == "file":
                     self._run_file(job)
                 else:
@@ -728,7 +812,7 @@ class Engine:
                 job.set("error", text="오류: " + str(e)[:200])
 
     # 받아쓰기: 긴 소리를 10분쯤씩, 말이 끊기는 곳에서 잘라 넣는다
-    def _stt_all(self, job, pcm, lang):
+    def _stt_all(self, job, pcm, lang, p0=0.0, share=1.0):
         total = len(pcm)
         block, search = 600 * SR, 20 * SR
         pos, cues = 0, []
@@ -745,7 +829,7 @@ class Engine:
             base = pos / SR
 
             def on_time(s, base=base):
-                job.set(pct=min(99.0, (base + s) * SR * 100 / total),
+                job.set(pct=min(99.0, (p0 + share * (base + s) * SR / total) * 100),
                         text=f"받아쓰는 중 — {fmt_clock(base + s)} / {fmt_clock(total / SR)}")
             segs, dl, dp = self.stt.transcribe(audio, fixed, lambda: job.cancel, on_time)
             if fixed is None and segs and dp >= 0.5:
@@ -785,6 +869,7 @@ class Engine:
         if job.p.get("path"):
             if cues and not job.cancel:
                 job.result["saved"] = self._save_beside(Path(job.p["path"]), cues, title)
+                self._save_compare(title, cues)
         elif self.cfg.get("save_files") and cues and not job.cancel:
             try:
                 d = HERE / "subs"
@@ -811,6 +896,68 @@ class Engine:
                 raise JobError(f"자막을 저장하지 못했습니다: {out} ({e.strerror})")
             saved.append(str(out))
         return saved
+
+    def _save_compare(self, title, cues):
+        """원문과 번역을 나란히 적어 둔다. 어디서 틀렸는지(받아쓰기/번역) 볼 때 쓴다."""
+        if not self.cfg.get("cache_transcripts", True):
+            return
+        try:
+            d = HERE / "cache"
+            d.mkdir(exist_ok=True)
+            text = "\r\n".join(f"{fmt_clock(c['s'])}\t{c.get('src', '')}\t{c.get('ko', '')}" for c in cues)
+            (d / (safe_name(title) + ".대조.txt")).write_bytes(text.encode("utf-8-sig"))
+        except OSError as e:
+            log("대조표 저장 실패(무시):", e)
+
+    def _run_rec(self, job):
+        rec, p = job.p["_rec"], job.p
+        rec.close()
+        try:
+            runs = rec.runs()
+            if not runs:
+                raise JobError("녹음된 소리가 없습니다. 영상을 재생한 채로 다시 해 주세요.")
+            raw = np.memmap(rec.path, dtype=np.int16, mode="r")
+            total = sum(b - a for a, b in runs)
+            log(f"  녹음 {total * rec.BLOCK / SR / 60:.1f}분, {len(runs)}구간")
+            job.set("stt", 0, "받아쓰기 준비 중")
+            if self.cfg["unload_between_stages"]:
+                self.tr.unload()
+            self.stt.load()
+            cues, done, lang = [], 0, p.get("lang")
+            for a, b in runs:
+                if job.cancel:
+                    return
+                pcm = raw[a * rec.BLOCK: b * rec.BLOCK]
+                part = self._stt_all(job, pcm, lang, done / total, (b - a) / total)
+                if part and lang in (None, "", "auto"):
+                    lang = part[0]["lang"]
+                # 소리 안의 위치 → 영상 시간. 재생 시각 보고의 잔떨림은 직선으로 맞춰 없앤다
+                rate = rec.times[a][1]
+                off = float(np.median([rec.times[a + i][0] - i * rec.BLOCK / SR * rate for i in range(b - a)]))
+                lo, hi = off, off + (b - a) * rec.BLOCK / SR * rate
+                # 같은 곳을 두 번 재생했으면 나중 것을 쓴다
+                cues = [c for c in cues if not lo <= (c["s"] + c["e"]) / 2 <= hi]
+                for c in part:
+                    c["s"], c["e"] = max(0.0, off + c["s"] * rate), max(0.1, off + c["e"] * rate)
+                cues += part
+                done += b - a
+            cues.sort(key=lambda c: c["s"])
+            raw = pcm = None
+            log(f"  받아쓰기 {len(cues)}줄")
+            if self.cfg["unload_between_stages"]:
+                self.stt.unload()
+            job.set("translate", 0, "번역 준비 중")
+            cues, scene, warn = self._translate(job, cues, p)
+            self._finish(job, cues, scene, warn, float(p.get("dur") or 0))
+        finally:
+            raw = pcm = None
+            self._cleanup(rec.dir)
+
+    def drop_rec(self, rid):
+        rec = self.recs.pop(rid, None)
+        if rec:
+            rec.close()
+            shutil.rmtree(rec.dir, ignore_errors=True)
 
     def _run_file(self, job):
         path = Path(job.p["path"])
@@ -851,6 +998,21 @@ class Engine:
         if not self.cfg.get("keep_media"):
             shutil.rmtree(work, ignore_errors=True)
 
+    def _cache_path(self, p):
+        """영상 파일은 받아쓴 글을 저장해 두고, 다시 만들 때는 번역만 한다."""
+        if not p.get("path") or not self.cfg.get("cache_transcripts", True):
+            return None
+        st = os.stat(p["path"])
+        key = "|".join(map(str, (os.path.basename(p["path"]), st.st_size, int(st.st_mtime),
+                                 self.cfg["whisper_model"], p.get("lang"))))
+        return HERE / "cache" / (hashlib.sha1(key.encode("utf-8")).hexdigest() + ".json")
+
+    def _cache_read(self, cache):
+        try:
+            return json.loads(cache.read_text(encoding="utf-8")) if cache and cache.exists() else None
+        except Exception:
+            return None
+
     def _process(self, job, path, work):
         """소리 꺼내기 → 받아쓰기 → 번역 → 저장"""
         p, pcm = job.p, None
@@ -861,11 +1023,19 @@ class Engine:
             log(f"  길이 {dur / 60:.1f}분")
             if job.cancel:
                 return
-            job.set("stt", 0, "받아쓰기 준비 중")
-            if self.cfg["unload_between_stages"]:
-                self.tr.unload()
-            self.stt.load()
-            cues = self._stt_all(job, pcm, p.get("lang"))
+            cache = self._cache_path(p)
+            cues = self._cache_read(cache)
+            if cues:
+                log("  지난번에 받아쓴 글을 그대로 씁니다 (번역만 다시)")
+            else:
+                job.set("stt", 0, "받아쓰기 준비 중")
+                if self.cfg["unload_between_stages"]:
+                    self.tr.unload()
+                self.stt.load()
+                cues = self._stt_all(job, pcm, p.get("lang"))
+                if cache and cues and not job.cancel:
+                    cache.parent.mkdir(exist_ok=True)
+                    cache.write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
             pcm = None
             if job.cancel:
                 return
@@ -961,9 +1131,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, job.view())
         self._send(404, {"error": "not found"})
 
+    def _rec_chunk(self, rec):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= n <= 4 * 1024 * 1024:
+                return self._send(413, {"error": "too large"})
+            pcm = self.rfile.read(n)
+            times = [tuple(float(x) for x in t.split("@")) for t in (self.headers.get("X-Times") or "").split(",") if t]
+            ok = rec is not None and all(len(t) == 2 for t in times) and rec.add(times, pcm)
+        except ValueError:
+            ok = False
+        self._send(200 if ok else 404, {"ok": ok} if ok else {"error": "녹음을 찾지 못했습니다"})
+
     def do_POST(self):
         if not self._allowed():
             return self._send(403, {"error": "forbidden"})
+        m = re.fullmatch(r"/rec/([0-9a-f]{12})/chunk", self.path)
+        if m:
+            return self._rec_chunk(ENGINE.recs.get(m.group(1)))
         try:
             n = int(self.headers.get("Content-Length") or 0)
             if n > 32 * 1024 * 1024:
@@ -975,6 +1160,22 @@ class Handler(BaseHTTPRequestHandler):
             if not re.match(r"^https?://", str(body.get("url") or "")):
                 return self._send(400, {"error": "링크가 올바르지 않습니다"})
             return self._send(200, ENGINE.submit("link", body).view())
+        if self.path == "/rec":
+            for k in [k for k, r in ENGINE.recs.items() if time.time() - r.last > 6 * 3600]:
+                ENGINE.drop_rec(k)
+            rec = Recording(body)
+            ENGINE.recs[rec.id] = rec
+            log("녹음 시작", body.get("title") or "")
+            return self._send(200, {"id": rec.id})
+        m = re.fullmatch(r"/rec/([0-9a-f]{12})/(finish|cancel)", self.path)
+        if m:
+            if m.group(1) not in ENGINE.recs:
+                return self._send(404, {"error": "녹음을 찾지 못했습니다 (도우미를 다시 켰나요?)"})
+            if m.group(2) == "cancel":
+                ENGINE.drop_rec(m.group(1))
+                return self._send(200, {"ok": True})
+            rec = ENGINE.recs.pop(m.group(1))
+            return self._send(200, ENGINE.submit("rec", dict(rec.p, dur=body.get("dur") or 0, _rec=rec)).view())
         if self.path == "/files":
             if self.headers.get("X-SmiAG-Local") != "1" or not os.path.isfile(str(body.get("path") or "")):
                 return self._send(400, {"error": "파일을 찾지 못했습니다"})

@@ -22,5 +22,7 @@
   "file_lang": "auto",
   "file_tone": "auto",
   "file_srt": false,
+  "_cache_transcripts": "영상 파일에서 받아쓴 글을 cache 폴더에 두고, 다시 만들 때 번역만 합니다.",
+  "cache_transcripts": true,
   "keep_media": false
 }

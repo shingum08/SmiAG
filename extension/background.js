@@ -116,7 +116,57 @@ async function mediaFor(tabId, pageUrl) {
   return { candidates: out.slice(0, 5), expect: list.length ? (list[0].dur || 0) : 0 };
 }
 
+// ── 재생하면서 받아 적기 ──
+const getRec = async () => (await chrome.storage.session.get('rec')).rec || null;
+const setRec = (rec) => (rec ? chrome.storage.session.set({ rec }) : chrome.storage.session.remove('rec'));
+
+async function endRec(make) {
+  const rec = await getRec();
+  if (!rec) return { ok: true };
+  await setRec(null);
+  chrome.tabs.sendMessage(rec.tabId, { t: 'recStop' }).catch(() => {});
+  const r = (await chrome.runtime.sendMessage({ t: 'offStop' }).catch(() => null)) || {};
+  chrome.offscreen.closeDocument().catch(() => {});
+  if (!make) { await helper('/rec/' + rec.id + '/cancel', {}).catch(() => {}); return { ok: true }; }
+  const j = await helper('/rec/' + rec.id + '/finish', { dur: r.dur || rec.dur || 0 });
+  const jobs = await getJobs();
+  jobs[j.id] = { key: rec.key, url: rec.url, title: rec.title, kind: 'rec', started: Date.now(), state: j.state, pct: 0, text: j.text };
+  await setJobs(jobs);
+  await refreshBadge(jobs, false);
+  return { ok: true, id: j.id };
+}
+
 const handlers = {
+  async recStart(msg) {
+    if (await getRec()) throw new Error('이미 다른 영상을 받아 적는 중입니다. 먼저 끝내 주세요.');
+    const s = await LS.getSettings();
+    const r = await helper('/rec', { url: msg.url, title: msg.title || '', lang: msg.lang || s.lang, tone: msg.tone || s.tone, notes: msg.notes || '', skip_interj: s.skipInterj });
+    try {
+      if (!(await chrome.offscreen.hasDocument())) {
+        await chrome.offscreen.createDocument({ url: 'offscreen.html', reasons: ['USER_MEDIA'], justification: '탭 소리를 받아 자막을 만듭니다' });
+      }
+      const o = await chrome.runtime.sendMessage({ t: 'offStart', id: r.id, streamId: msg.streamId, listen: msg.listen });
+      if (!o || o.error) throw new Error((o && o.error) || '소리를 받지 못했습니다');
+    } catch (e) { await helper('/rec/' + r.id + '/cancel', {}).catch(() => {}); chrome.offscreen.closeDocument().catch(() => {}); throw e; }
+    await setRec({ id: r.id, tabId: msg.tabId, key: LS.keyOf(msg.url), url: msg.url, title: msg.title || '', listen: !!msg.listen, started: Date.now() });
+    chrome.tabs.sendMessage(msg.tabId, { t: 'recStart', id: r.id }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: '#c0392b' }); chrome.action.setBadgeText({ text: 'REC' });
+    return { ok: true, id: r.id };
+  },
+  async recState(msg) {
+    const rec = await getRec();
+    if (!rec || rec.id !== msg.id) return;
+    if (msg.ended) return endRec(true);
+    delete msg.t;
+    await setRec(Object.assign(rec, msg));
+  },
+  async recFor(msg, sender) {
+    const rec = await getRec();
+    return { id: rec && sender.tab && sender.tab.id === rec.tabId ? rec.id : null };
+  },
+  async recEnd(msg) { const r = await endRec(msg.make); if (!msg.make) chrome.action.setBadgeText({ text: '' }); return r; },
+  async recListen(msg) { const rec = await getRec(); if (rec) await setRec(Object.assign(rec, { listen: msg.on })); await chrome.runtime.sendMessage({ t: 'offListen', on: msg.on }).catch(() => {}); return { ok: true }; },
+
   // 영상이 있는 프레임이 알려 주는 정보
   async media(msg, sender) {
     if (!sender.tab) return;
@@ -138,7 +188,7 @@ const handlers = {
     try { health = await helper('/health'); } catch (e) { health = null; }
     const jobs = await pollJobs();
     chrome.action.getBadgeText({}).then((t) => { if (t === '✓') chrome.action.setBadgeText({ text: '' }); });
-    return { health, jobs };
+    return { health, jobs, rec: await getRec() };
   },
 
   async start(msg) {
