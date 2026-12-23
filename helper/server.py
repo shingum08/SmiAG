@@ -32,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 SR = 16000
 HERE = Path(__file__).resolve().parent
 
@@ -44,6 +44,7 @@ DEFAULTS = {
     "whisper_compute": "int8",           # GTX 16xx 계열은 float16 이 불안정해서 int8
     "whisper_cpu_model": "small",
     "beam_size": 5,
+    "catch_whispers": True,              # 귓속말·흘리는 말까지 (작은 소리를 키우고, 놓친 곳을 한 번 더 듣는다)
     # 번역
     "ollama_url": "http://127.0.0.1:11434",
     "translate_model": "hf.co/TrevorJS/gemma-4-E4B-it-uncensored-GGUF:Q4_K_M",
@@ -201,6 +202,59 @@ def split_words(words, lang, max_dur=8.0):
     return split_words(words[: best + 1], lang, max_dur) + split_words(words[best + 1:], lang, max_dur)
 
 
+# 소리만 있는 곳에서 모델이 버릇처럼 지어내는 말. 2차 확인에서만 버린다
+STOCK_PHRASES = re.compile(
+    r"(ありがとうございま(す|した)|ありがとう|さよう?なら|おやすみなさい|お疲れ様でした|お?はい|どうも|はい|ええ|うん|"
+    r"いい(です)?(ね|よ)?|よいしょ|バイバイ|thank you|thanks|bye|okay|ok|yes|you|so|gracias|adiós|sí|bueno)", re.I)
+
+
+def is_stock(text):
+    return STOCK_PHRASES.fullmatch(re.sub(r"[\s、。，．,.！!？?…ー〜~]+", "", text)) is not None or \
+        STOCK_PHRASES.fullmatch(text.strip(" .!?")) is not None
+
+
+def level_audio(audio):
+    """작은 소리(귓속말)를 키워 말소리 크기를 고르게 한다. 실패하면 원래 소리를 쓴다."""
+    ff = ffmpeg_exe()
+    if not ff or len(audio) < SR:
+        return audio
+    r = subprocess.run([ff, "-nostdin", "-loglevel", "error", "-f", "f32le", "-ar", str(SR), "-ac", "1", "-i", "pipe:0",
+                        "-af", "highpass=f=80,dynaudnorm=f=300:g=9:m=30:p=0.7:t=0.001",
+                        "-f", "f32le", "-ar", str(SR), "-ac", "1", "pipe:1"],
+                       input=audio.astype(np.float32).tobytes(), capture_output=True)
+    out = np.frombuffer(r.stdout, dtype=np.float32)
+    if r.returncode != 0 or abs(len(out) - len(audio)) > SR // 10:
+        log("소리 고르기 실패(원래 소리로 진행)")
+        return audio
+    return out
+
+
+def missed_spans(audio, spans):
+    """글이 안 나온 곳 가운데 소리가 있는 구간 [(시작 초, 끝 초)]. spans: 이미 글이 나온 구간"""
+    h = SR // 10
+    n = len(audio) // h
+    if n < 10:
+        return []
+    db = 20 * np.log10(np.sqrt(np.mean(np.square(audio[: n * h].reshape(n, h)), axis=1)) + 1e-6)
+    on = db > max(float(np.percentile(db, 10)) + 6, -58)
+    for s, e in spans:
+        on[max(0, int(s * 10) - 3): int(e * 10) + 3] = False
+    out, i = [], 0
+    while i < n:
+        if not on[i]:
+            i += 1
+            continue
+        j = last = i
+        while j < n and j - last <= 7 and j - i < 250:
+            if on[j]:
+                last = j
+            j += 1
+        if last - i >= 12:                       # 1.2초가 안 되는 조각은 지어내기 쉬워 뺀다
+            out.append((max(0.0, i / 10 - 0.2), min(n / 10, last / 10 + 0.3)))
+        i = j
+    return out
+
+
 class Stt:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -259,18 +313,41 @@ class Stt:
 
     def transcribe(self, audio, lang, should_stop=lambda: False, on_time=lambda s: None):
         """audio: float32 16k. 돌려줌: ([(start_s, end_s, text)], 언어, 확률)"""
+        boost = bool(self.cfg.get("catch_whispers", True))
+        loud = level_audio(audio) if boost else audio
+        vad = dict(threshold=0.15, min_silence_duration_ms=400, speech_pad_ms=300) if boost else \
+            dict(min_silence_duration_ms=400, speech_pad_ms=200)
         segs, info = self.model.transcribe(
-            audio,
+            loud,
             language=lang,
             beam_size=int(self.cfg["beam_size"]),
             condition_on_previous_text=False,   # 소리만 나는 구간에서 같은 말을 되풀이하는 것을 막는다
             vad_filter=True,
-            vad_parameters=dict(min_silence_duration_ms=400, speech_pad_ms=200),
+            vad_parameters=vad,
             word_timestamps=True,
             hallucination_silence_threshold=2.0,
             language_detection_segments=3,
         )
         use_lang = lang or info.language
+        out = self._collect(segs, use_lang, should_stop, on_time)
+        if boost and not should_stop():
+            found = 0
+            for a, b in missed_spans(audio, [(s, e) for s, e, _ in out]):
+                if should_stop():
+                    break
+                part, _ = self.model.transcribe(
+                    loud[int(a * SR): int(b * SR)], language=use_lang, beam_size=int(self.cfg["beam_size"]),
+                    condition_on_previous_text=False, vad_filter=False, word_timestamps=True)
+                for s, e, t in self._collect(part, use_lang, should_stop, lambda x: None, strict=True):
+                    out.append((a + s, a + e, t))
+                    found += 1
+            out.sort(key=lambda c: c[0])
+            if found:
+                log(f"  놓친 곳에서 {found}줄 더 찾음")
+        return out, info.language, info.language_probability
+
+    @staticmethod
+    def _collect(segs, use_lang, should_stop, on_time, strict=False):
         out = []
         for s in segs:
             if should_stop():
@@ -281,7 +358,9 @@ class Stt:
                 continue
             if s.no_speech_prob > 0.7 and s.avg_logprob < -0.5:
                 continue
-            if s.avg_logprob < -1.3:
+            if s.avg_logprob < (-0.65 if strict else -1.3):
+                continue
+            if strict and (is_stock(text) or s.compression_ratio > 2.2):
                 continue
             words = [(w.start, w.end, w.word) for w in (s.words or [])]
             if not words:
@@ -291,7 +370,7 @@ class Stt:
                 t = collapse_repeats("".join(w[2] for w in part).strip())
                 if t:
                     out.append((part[0][0], part[-1][1], t))
-        return out, info.language, info.language_probability
+        return out
 
 
 # ───────────────────────── 번역 ─────────────────────────
@@ -1004,7 +1083,8 @@ class Engine:
             return None
         st = os.stat(p["path"])
         key = "|".join(map(str, (os.path.basename(p["path"]), st.st_size, int(st.st_mtime),
-                                 self.cfg["whisper_model"], p.get("lang"))))
+                                 self.cfg["whisper_model"], p.get("lang"),
+                                 "w2" if self.cfg.get("catch_whispers", True) else "w0")))
         return HERE / "cache" / (hashlib.sha1(key.encode("utf-8")).hexdigest() + ".json")
 
     def _cache_read(self, cache):

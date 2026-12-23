@@ -8,6 +8,8 @@
   "whisper_compute": "int8",
   "whisper_cpu_model": "small",
   "beam_size": 5,
+  "_catch_whispers": "귓속말과 흘리는 말까지 받아 적습니다. 말이 아닌 곳에 엉뚱한 자막이 많이 생기면 false 로 바꾸세요.",
+  "catch_whispers": true,
   "ollama_url": "http://127.0.0.1:11434",
   "_translate_model": "번역 모델. 바꾸면 명령 창에서 'ollama pull 모델이름' 으로 먼저 받아야 합니다.",
   "translate_model": "hf.co/TrevorJS/gemma-4-E4B-it-uncensored-GGUF:Q4_K_M",
