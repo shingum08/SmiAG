@@ -77,12 +77,39 @@ def read_subs(path):
     return cues
 
 
+class Keys:
+    """윈도우 전체에서 ← → 스페이스가 눌렸는지 본다 (다른 창이 앞에 있어도). 이 세 키 말고는 보지 않는다."""
+    CODES = {0x25: "left", 0x27: "right", 0x20: "space"}
+
+    def __init__(self):
+        self.read, self.down = None, {}
+        if os.name == "nt":
+            try:
+                import ctypes
+                fn = ctypes.windll.user32.GetAsyncKeyState
+                fn.argtypes, fn.restype = [ctypes.c_int], ctypes.c_short
+                self.read = fn
+            except Exception:
+                pass
+
+    def pressed(self):
+        out = []
+        for code, name in self.CODES.items():
+            state = self.read(code) if self.read else 0
+            now = bool(state & 0x8000)
+            # 짧게 눌렀다 뗀 것도 놓치지 않게, 마지막 확인 뒤 눌린 적이 있는지(맨 아래 비트)도 본다
+            if (now or state & 1) and not self.down.get(code):
+                out.append(name)
+            self.down[code] = now
+        return out
+
+
 class Clock:
     """영상 시간. 크롬이 알려 주면 그걸 따르고, 아니면 스스로 흐른다."""
     def __init__(self, port):
         self.port = port
         self.t, self.at, self.rate, self.playing = 0.0, time.monotonic(), 1.0, False
-        self.auto, self.linked = port is not None, False
+        self.auto, self.linked = True, False
         if port:
             threading.Thread(target=self._poll, daemon=True).start()
 
@@ -131,7 +158,7 @@ class App:
         self.root.title("자막 창 - " + (title or ""))
         self.sw, self.sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         st = {"cx": self.sw // 2, "bottom": int(self.sh * 0.88), "size": max(18, self.sh // 32),
-              "width": int(self.sw * 0.6), "shade": 45, "show": "ko", "cover": False, "rows": 2}
+              "width": int(self.sw * 0.6), "shade": 45, "show": "ko", "cover": False, "rows": 2, "keys": True, "step": 10}
         try:
             saved = json.loads(STATE.read_text(encoding="utf-8"))
             st.update({k: saved[k] for k in st if k in saved})
@@ -169,6 +196,9 @@ class App:
             w.bind("<ButtonPress-1>", self.grab)
             w.bind("<B1-Motion>", self.move)
             w.bind("<ButtonRelease-1>", lambda e: self.save())
+        if self.keys.read:                           # 스페이스가 초점 있는 단추를 한 번 더 누르지 않게
+            for cls in ("Button", "Checkbutton"):
+                self.root.bind_class(cls, "<Key-space>", lambda e: "break")
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
         self.tick()
         self.lift()
@@ -179,6 +209,7 @@ class App:
         r.resizable(False, False)
         r.attributes("-topmost", True)
         pad = {"padx": 3, "pady": 3}
+        self.hand = []
         tk.Label(r, text=(title or "자막")[:48], anchor="w").grid(row=0, column=0, columnspan=6, sticky="we", padx=8, pady=(8, 0))
         self.status = tk.Label(r, anchor="w", fg="#2f5fd0")
         self.status.grid(row=1, column=0, columnspan=6, sticky="we", padx=8)
@@ -193,7 +224,9 @@ class App:
         self.btn_play = tk.Button(f, width=8, command=self.toggle)
         self.btn_play.pack(side="left", **pad)
         for d in (-10, -1, 1, 10):
-            tk.Button(f, text=f"{d:+d}초", command=lambda d=d: self.manual(self.clock.now() + d)).pack(side="left", **pad)
+            b = tk.Button(f, text=f"{d:+d}초", command=lambda d=d: self.manual(self.clock.now() + d))
+            b.pack(side="left", **pad)
+            self.hand.append(b)
         self.entry = tk.Entry(f, width=8, justify="center")
         self.entry.pack(side="left", **pad)
         self.entry.bind("<Return>", lambda e: self.goto())
@@ -246,9 +279,38 @@ class App:
         tk.Button(f, text="−", command=lambda: self.set_rows(-0.25)).pack(side="left", **pad)
         tk.Button(f, text="+", command=lambda: self.set_rows(0.25)).pack(side="left", **pad)
 
+        f = tk.Frame(r)
+        f.grid(row=8, column=0, columnspan=6, sticky="we", padx=5, pady=(0, 8))
+        self.keys = Keys()
+        self.use_keys = tk.BooleanVar(value=self.st["keys"])
+        self.chk_keys = tk.Checkbutton(f, text="키보드 ← → 로 함께 이동 (스페이스: 멈춤)", variable=self.use_keys, command=self.set_keys)
+        self.chk_keys.pack(side="left", **pad)
+        self.step = tk.StringVar(value=f"{self.st['step']}초")
+        tk.OptionMenu(f, self.step, "5초", "10초", "15초", "30초", command=self.set_keys).pack(side="left")
+        # 영상을 따라가는 동안에는 쓸 일이 없는 단추들
+        self.hand = [self.btn_play, self.bar, self.entry] + self.hand
+
+    def following(self):
+        return self.clock.auto and self.clock.linked
+
     def manual(self, t=None, playing=None):
-        self.clock.auto = False
-        self.clock.set(t, playing)
+        """손으로 옮기기. 영상을 따라가는 중에는 쓰지 않는다. 나중에 영상이 잡히면 저절로 다시 따라간다."""
+        if not self.following():
+            self.clock.set(t, playing)
+
+    def set_keys(self, *_):
+        self.st["keys"], self.st["step"] = self.use_keys.get(), int(self.step.get()[:-1])
+        self.save()
+
+    def on_keys(self):
+        names = self.keys.pressed()                  # 늘 읽어서 밀린 눌림을 비운다
+        if not self.st["keys"] or self.following() or self.root.focus_get() is self.entry:
+            return
+        for n in names:
+            if n == "space":
+                self.manual(playing=not self.clock.playing)
+            else:
+                self.manual(self.clock.now() + (self.st["step"] if n == "right" else -self.st["step"]))
 
     def toggle(self):
         self.manual(playing=not self.clock.playing)
@@ -267,11 +329,11 @@ class App:
         self.offset = round(self.offset + d, 1)
 
     def set_rate(self, v):
-        self.clock.auto = False
-        self.clock.set(rate=float(v))
+        if not self.following():
+            self.clock.set(rate=float(v))
 
     def go_auto(self):
-        self.clock.auto = True
+        self.clock.auto = not self.clock.auto
 
     def set_mode(self, label):
         self.st["show"] = next(k for k, v in MODES.items() if v == label)
@@ -362,6 +424,7 @@ class App:
         return ko or src
 
     def tick(self):
+        self.on_keys()
         c = self.clock
         t = c.now()
         text = self.cue_at(t - self.offset)
@@ -377,11 +440,13 @@ class App:
         if c.auto and c.linked:
             s = "영상에 저절로 맞추는 중"
         elif c.auto:
-            s = "영상 시간을 못 찾음. 영상과 동시에 '시작'을 누르세요"
+            s = "영상을 못 찾음. 영상과 동시에 '시작'을 누르세요" if self.clock.port else "영상과 동시에 '시작'을 누르세요"
         else:
             s = "손으로 맞추는 중"
         self.status.config(text=f"{clock_text(t)} / {clock_text(self.dur)} · {s}")
-        self.btn_auto.config(state="normal" if c.linked and not c.auto else "disabled")
+        self.btn_auto.config(state="normal" if c.linked else "disabled", text="손으로 맞추기" if c.auto and c.linked else "영상에 맞추기")
+        for w in self.hand:
+            w.config(state="disabled" if self.following() else "normal")
         self.root.after(50, self.tick)
 
     def lift(self):

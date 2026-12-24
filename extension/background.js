@@ -98,7 +98,17 @@ async function doPoll() {
 
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'poll') pollJobs(); });
 chrome.runtime.onStartup.addListener(() => pollJobs());
-chrome.runtime.onInstalled.addListener(() => pollJobs());
+chrome.runtime.onInstalled.addListener(async () => {
+  pollJobs();
+  for (const t of await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] })) await wake(t.id);
+});
+
+// 이미 열려 있던 탭에는 영상 따라가기가 안 들어가 있으므로 넣어 준다 (들어 있으면 아무 일도 없다)
+async function wake(tabId) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['common.js', 'content.js'] });
+  } catch (e) { /* 크롬 설정 화면처럼 넣을 수 없는 탭 */ }
+}
 
 // 탭이 닫히면 그 탭에서 본 영상 주소 메모를 지운다
 chrome.tabs.onRemoved.addListener((tabId) => chrome.storage.session.remove('media:' + tabId));
@@ -142,6 +152,7 @@ const getFloat = async () => (await chrome.storage.session.get('float')).float |
 const handlers = {
   // 저장된 자막을 다른 페이지의 같은 영상에 붙인다
   async attachSub(msg) {
+    if (msg.tabId) await wake(msg.tabId);
     const from = (await chrome.storage.local.get('sub:' + msg.from))['sub:' + msg.from];
     if (!from) throw new Error('저장된 자막이 없습니다');
     const key = LS.keyOf(msg.url);
@@ -170,6 +181,7 @@ const handlers = {
     await helper('/float', { title: rec.title, dur: rec.dur, offset: rec.offset || 0, cues: rec.cues.map((c) => ({ s: c.s, e: c.e, ko: c.ko, src: c.src })), show: (await LS.getSettings()).show });
     const float = { tabId: msg.tabId || 0, dur: rec.dur || 0 };
     await chrome.storage.session.set({ float });
+    if (float.tabId) await wake(float.tabId);
     if (float.tabId) chrome.tabs.sendMessage(float.tabId, { t: 'floatStart', dur: float.dur }).catch(() => {});
     return { ok: true };
   },

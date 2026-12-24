@@ -160,7 +160,7 @@ async function init() {
 
   $('pick').onchange = pickNote;
   $('btnAttach').onclick = async () => {
-    try { await call({ t: 'attachSub', from: $('pick').value, url: tab.url }); showMsg(''); await loadRec(); await loadPicks(); $('vPick').open = false; }
+    try { await call({ t: 'attachSub', from: $('pick').value, url: tab.url, tabId: tab.id }); showMsg(''); await loadRec(); await loadPicks(); $('vPick').open = false; }
     catch (e) { showMsg('붙이지 못했습니다: ' + e.message); }
     render();
   };

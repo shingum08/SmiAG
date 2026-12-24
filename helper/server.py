@@ -32,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 SR = 16000
 HERE = Path(__file__).resolve().parent
 

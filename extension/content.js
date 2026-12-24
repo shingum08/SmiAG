@@ -1,7 +1,9 @@
 // 영상이 있는 프레임에서: 저장된 자막을 재생 위치에 맞춰 보여 준다
 (() => {
-  if (window.__liveSubLoaded) return;
-  window.__liveSubLoaded = true;
+  // 확장 프로그램을 새로고침하면 예전 것은 멈춘다. 그때는 새 것이 이어받는다
+  if (window.__liveSubAlive && window.__liveSubAlive()) return;
+  window.__liveSubAlive = () => alive();
+  document.getElementById('__livesub_overlay')?.remove();
 
   const SIZE = { s: 0.026, m: 0.034, l: 0.042, xl: 0.052 };
   let settings = Object.assign({}, LS.DEFAULTS);

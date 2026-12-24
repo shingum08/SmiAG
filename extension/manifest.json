@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "자막 도우미",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "영상 링크로 한국어 자막을 만들어 두고, 다음에 볼 때 재생 위치에 맞춰 보여 줍니다. 받아쓰기와 번역은 내 PC 안에서 합니다.",
-  "permissions": ["storage", "unlimitedStorage", "alarms", "tabCapture", "offscreen", "activeTab"],
+  "permissions": ["storage", "unlimitedStorage", "alarms", "tabCapture", "offscreen", "activeTab", "scripting"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js" },
   "action": { "default_popup": "popup.html", "default_title": "자막 도우미" },
