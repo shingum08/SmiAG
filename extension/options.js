@@ -50,12 +50,14 @@ async function renderList() {
 async function init() {
   fill($('lang'), LS.LANGS);
   fill($('tone'), LS.TONES);
+  fill($('show'), LS.SHOWS);
+  fill($('target'), LS.TARGETS);
   const s = await LS.getSettings();
-  for (const id of ['enabled', 'showSrc', 'skipInterj']) {
+  for (const id of ['enabled', 'skipInterj']) {
     $(id).checked = !!s[id];
     $(id).onchange = () => LS.setSettings({ [id]: $(id).checked });
   }
-  for (const id of ['size', 'lang', 'tone']) {
+  for (const id of ['size', 'lang', 'tone', 'show', 'target']) {
     $(id).value = s[id];
     $(id).onchange = () => LS.setSettings({ [id]: $(id).value });
   }
@@ -63,6 +65,11 @@ async function init() {
   $('pos').onchange = () => {
     const v = Math.max(0, Math.min(90, parseInt($('pos').value, 10) || 0));
     $('pos').value = v; LS.setSettings({ pos: v });
+  };
+  $('shade').value = s.shade;
+  $('shade').onchange = () => {
+    const v = Math.max(0, Math.min(100, parseInt($('shade').value, 10) || 0));
+    $('shade').value = v; LS.setSettings({ shade: v });
   };
   renderList();
   chrome.storage.onChanged.addListener((ch) => { if (ch.idx) renderList(); });

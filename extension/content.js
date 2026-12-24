@@ -14,6 +14,7 @@
   let track = null, trackSig = '';
   let fastTimer = null;
   let dead = false;
+  let floatDur = null;     // 별도 자막 창이 이 탭을 따라가는 중이면 그 자막의 영상 길이
 
   const alive = () => { try { return !dead && !!chrome.runtime.id; } catch (e) { return false; } };
   function stopAll() { dead = true; clearInterval(slowTimer); clearInterval(fastTimer); if (host) host.remove(); }
@@ -64,7 +65,7 @@
       <style>
         .box { display:flex; flex-direction:column; align-items:center; gap:.15em; text-align:center;
                font-family:'Malgun Gothic','Apple SD Gothic Neo','Noto Sans KR',sans-serif; font-weight:700; line-height:1.3; }
-        .ko, .src { display:inline-block; padding:.12em .5em; border-radius:.25em; background:rgba(0,0,0,.55); color:#fff;
+        .ko, .src { display:inline-block; padding:.12em .5em; border-radius:.25em; background:rgba(0,0,0,var(--shade,.55)); color:#fff;
                text-shadow:0 0 3px #000, 0 0 3px #000, 1px 1px 2px #000; white-space:pre-wrap; word-break:keep-all; overflow-wrap:anywhere; }
         .src { font-size:.62em; font-weight:500; color:#e6e6e6; }
         .ko:empty, .src:empty { display:none; }
@@ -82,7 +83,7 @@
     const r = video.getBoundingClientRect();
     const visible = r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight;
     const nativeFs = fs === video;                 // 영상 자체가 전체화면이면 상자를 못 얹는다 → 내장 자막으로
-    host.style.display = (visible && !nativeFs && matched && settings.enabled) ? 'block' : 'none';
+    host.style.display = (visible && !nativeFs && matched && settings.enabled && floatDur === null) ? 'block' : 'none';
     if (!visible) return;
     const fontPx = Math.max(13, Math.min(64, r.width * (SIZE[settings.size] || SIZE.m)));
     host.style.left = (r.left + r.width / 2) + 'px';
@@ -90,14 +91,15 @@
     host.style.transform = 'translate(-50%,-100%)';
     host.style.width = (r.width * 0.92) + 'px';
     host.style.fontSize = fontPx + 'px';
+    host.style.setProperty('--shade', settings.shade / 100);
     syncNativeTrack(nativeFs);
   }
 
   // 영상 자체가 전체화면일 때 쓰는 브라우저 내장 자막
   function syncNativeTrack(on) {
-    const want = on && matched && settings.enabled && rec;
+    const want = on && matched && settings.enabled && rec && floatDur === null;
     if (!want) { if (track) track.mode = 'disabled'; return; }
-    const sig = rec.created + ':' + (rec.offset || 0) + ':' + settings.showSrc;
+    const sig = rec.created + ':' + (rec.offset || 0) + ':' + settings.show;
     if (!track || track.__video !== video) {
       track = video.addTextTrack('subtitles', '한국어 (자막 도우미)', 'ko');
       track.__video = video; trackSig = '';
@@ -107,7 +109,7 @@
       const off = rec.offset || 0;
       for (const c of rec.cues) {
         const s = Math.max(0, c.s + off), e = Math.max(s + 0.1, c.e + off);
-        try { track.addCue(new VTTCue(s, e, (c.ko || c.src) + (settings.showSrc && c.ko ? '\n' + c.src : ''))); } catch (err) { /* 무시 */ }
+        try { track.addCue(new VTTCue(s, e, LS.linesOf(c, settings.show).filter(Boolean).join('\n'))); } catch (err) { /* 무시 */ }
       }
       trackSig = sig;
     }
@@ -131,8 +133,7 @@
     if (idx === lastIdx) return;
     lastIdx = idx;
     const c = idx >= 0 ? rec.cues[idx] : null;
-    koEl.textContent = c ? (c.ko || c.src) : '';
-    srcEl.textContent = (c && settings.showSrc && c.ko) ? c.src : '';
+    [koEl.textContent, srcEl.textContent] = LS.linesOf(c, settings.show);
   }
 
   function setFast(on) {
@@ -209,6 +210,28 @@
     reportTime(false);
   }
 
+  // ── 별도 자막 창에 지금 영상 시간을 알린다 ──
+  let floatTimer = null, floatVideo = null;
+  async function reportFloat() {
+    const v = floatVideo;
+    if (floatDur === null || !v || !durOk(v, { dur: floatDur })) return;   // 광고 영상은 따라가지 않는다
+    const r = await send({ t: 'floatTime', wall: Date.now(), vt: v.currentTime, rate: v.playbackRate,
+      playing: !v.paused && !v.seeking && !v.ended && v.readyState >= 3 });
+    if (r && r.open === false) setFloat(null);
+  }
+  const FLOAT_EVENTS = ['play', 'playing', 'pause', 'waiting', 'seeking', 'seeked', 'ratechange', 'ended'];
+  function setFloat(dur) {
+    clearInterval(floatTimer); floatTimer = null;
+    if (floatVideo) FLOAT_EVENTS.forEach((k) => floatVideo.removeEventListener(k, reportFloat));
+    floatDur = dur; floatVideo = dur === null ? null : video;
+    if (floatVideo) {
+      FLOAT_EVENTS.forEach((k) => floatVideo.addEventListener(k, reportFloat));
+      floatTimer = setInterval(reportFloat, 500);
+      reportFloat();
+    }
+    place();
+  }
+
   // ── 느린 점검: 영상이 생겼는지, 바뀌었는지 ──
   async function tick() {
     if (!alive()) return stopAll();
@@ -216,7 +239,11 @@
     if (!v) { if (video) { attach(null); matched = false; place(); if (host) host.style.display = 'none'; } lastSig = ''; return; }
     const changed = v !== video;
     attach(v);
-    if (changed) setRecording(recId || ((await send({ t: 'recFor' })) || {}).id || null);
+    if (changed) {
+      const on = (await send({ t: 'recFor' })) || {};
+      setRecording(recId || on.id || null);
+      setFloat(typeof on.float === 'number' ? on.float : null);
+    }
     const sig = location.href + '|' + (v.currentSrc || '') + '|' + Math.round(isFinite(v.duration) ? v.duration : 0) + '|' + Math.min(3, playlists.size);
     if (sig !== lastSig) {
       lastSig = sig;
@@ -236,6 +263,8 @@
     if (msg && msg.t === 'subsUpdated') loadSubs();
     if (msg && msg.t === 'recStart' && video) setRecording(msg.id);
     if (msg && msg.t === 'recStop') setRecording(null);
+    if (msg && msg.t === 'floatStart' && video) setFloat(msg.dur);
+    if (msg && msg.t === 'floatStop') setFloat(null);
   });
 
   chrome.storage.onChanged.addListener((ch, area) => {

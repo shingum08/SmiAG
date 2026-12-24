@@ -136,11 +136,64 @@ async function endRec(make) {
   return { ok: true, id: j.id };
 }
 
+// ── 별도 자막 창 ──
+const getFloat = async () => (await chrome.storage.session.get('float')).float || null;
+
 const handlers = {
+  // 저장된 자막을 다른 페이지의 같은 영상에 붙인다
+  async attachSub(msg) {
+    const from = (await chrome.storage.local.get('sub:' + msg.from))['sub:' + msg.from];
+    if (!from) throw new Error('저장된 자막이 없습니다');
+    const key = LS.keyOf(msg.url);
+    const rec = Object.assign({}, from, { key, url: msg.url, created: Date.now() });
+    const idx = (await chrome.storage.local.get('idx')).idx || {};
+    idx[key] = { url: rec.url, title: rec.title, dur: rec.dur, n: rec.cues.length, created: rec.created };
+    await chrome.storage.local.set({ ['sub:' + key]: rec, idx });
+    notifyTabs(key);
+    return { ok: true };
+  },
+  // 자막 파일을 읽어 이 페이지에 붙인다. 길이를 모르면(dur 0) 어떤 영상에든 붙는다
+  async importSub(msg) {
+    const key = LS.keyOf(msg.url);
+    const rec = { key, url: msg.url, title: msg.title, dur: msg.dur || 0, created: Date.now(), offset: 0, note: '', warn: '', translator: '', cues: msg.cues };
+    const idx = (await chrome.storage.local.get('idx')).idx || {};
+    idx[key] = { url: rec.url, title: rec.title, dur: rec.dur, n: rec.cues.length, created: rec.created };
+    await chrome.storage.local.set({ ['sub:' + key]: rec, idx });
+    notifyTabs(key);
+    return { ok: true };
+  },
+  async floatOpen(msg) {
+    const rec = (await chrome.storage.local.get('sub:' + msg.key))['sub:' + msg.key];
+    if (!rec) throw new Error('저장된 자막이 없습니다');
+    const old = await getFloat();
+    if (old && old.tabId) chrome.tabs.sendMessage(old.tabId, { t: 'floatStop' }).catch(() => {});
+    await helper('/float', { title: rec.title, dur: rec.dur, offset: rec.offset || 0, cues: rec.cues.map((c) => ({ s: c.s, e: c.e, ko: c.ko, src: c.src })), show: (await LS.getSettings()).show });
+    const float = { tabId: msg.tabId || 0, dur: rec.dur || 0 };
+    await chrome.storage.session.set({ float });
+    if (float.tabId) chrome.tabs.sendMessage(float.tabId, { t: 'floatStart', dur: float.dur }).catch(() => {});
+    return { ok: true };
+  },
+  async floatTime(msg, sender) {
+    const f = await getFloat();
+    if (!f || !sender.tab || sender.tab.id !== f.tabId) return { open: false };
+    const r = await helper('/float/clock', { vt: msg.vt, wall: msg.wall, rate: msg.rate, playing: msg.playing });
+    if (!r.open) await chrome.storage.session.remove('float');
+    return r;
+  },
+  // 저장된 자막 목록. 지금 영상과 길이가 비슷한 것부터
+  async listSubs(msg) {
+    const idx = (await chrome.storage.local.get('idx')).idx || {};
+    const dur = msg.url ? (await mediaFor(msg.tabId, msg.url)).expect : 0;
+    const near = (it) => !!(dur && it.dur && Math.abs(it.dur - dur) <= 3);
+    const items = Object.entries(idx).map(([key, it]) => ({ key, title: it.title, dur: it.dur, created: it.created, near: near(it) }));
+    items.sort((a, b) => (b.near - a.near) || (b.created - a.created));
+    return { items, dur };
+  },
+
   async recStart(msg) {
     if (await getRec()) throw new Error('이미 다른 영상을 받아 적는 중입니다. 먼저 끝내 주세요.');
     const s = await LS.getSettings();
-    const r = await helper('/rec', { url: msg.url, title: msg.title || '', lang: msg.lang || s.lang, tone: msg.tone || s.tone, notes: msg.notes || '', skip_interj: s.skipInterj });
+    const r = await helper('/rec', { url: msg.url, title: msg.title || '', lang: msg.lang || s.lang, tone: msg.tone || s.tone, target: msg.target || s.target, notes: msg.notes || '', skip_interj: s.skipInterj });
     try {
       if (!(await chrome.offscreen.hasDocument())) {
         await chrome.offscreen.createDocument({ url: 'offscreen.html', reasons: ['USER_MEDIA'], justification: '탭 소리를 받아 자막을 만듭니다' });
@@ -162,7 +215,9 @@ const handlers = {
   },
   async recFor(msg, sender) {
     const rec = await getRec();
-    return { id: rec && sender.tab && sender.tab.id === rec.tabId ? rec.id : null };
+    const f = await getFloat();
+    return { id: rec && sender.tab && sender.tab.id === rec.tabId ? rec.id : null,
+      float: f && sender.tab && sender.tab.id === f.tabId ? f.dur : null };
   },
   async recEnd(msg) { const r = await endRec(msg.make); if (!msg.make) chrome.action.setBadgeText({ text: '' }); return r; },
   async recListen(msg) { const rec = await getRec(); if (rec) await setRec(Object.assign(rec, { listen: msg.on })); await chrome.runtime.sendMessage({ t: 'offListen', on: msg.on }).catch(() => {}); return { ok: true }; },
@@ -197,7 +252,7 @@ const handlers = {
     const media = await mediaFor(msg.tabId, msg.url);
     const body = {
       url: msg.url, title: msg.title || '', candidates: media.candidates, expect: media.expect,
-      lang: msg.lang || s.lang, tone: msg.tone || s.tone, notes: msg.notes || '', skip_interj: s.skipInterj,
+      lang: msg.lang || s.lang, tone: msg.tone || s.tone, target: msg.target || s.target, notes: msg.notes || '', skip_interj: s.skipInterj,
     };
     const r = await helper('/jobs', body);
     const jobs = await getJobs();
@@ -213,7 +268,7 @@ const handlers = {
     if (!rec) throw new Error('저장된 자막이 없습니다');
     const s = await LS.getSettings();
     const body = {
-      url: rec.url, title: rec.title, dur: rec.dur, tone: msg.tone || s.tone, notes: msg.notes || '',
+      url: rec.url, title: rec.title, dur: rec.dur, tone: msg.tone || s.tone, target: msg.target || s.target, notes: msg.notes || '',
       skip_interj: s.skipInterj, cues: rec.cues.map((c) => ({ s: c.s, e: c.e, src: c.src, lang: c.lang })),
     };
     const r = await helper('/retranslate', body);

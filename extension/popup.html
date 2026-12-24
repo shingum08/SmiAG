@@ -48,6 +48,7 @@
         <label class="switch"><input type="checkbox" id="chkEnabled"> 자막 보이기</label>
       </div>
       <div id="recWarn" class="note warn" hidden></div>
+      <label>보여 줄 글 <select id="show"></select></label>
       <div class="row sync">
         <span>싱크</span>
         <button data-d="-0.5" title="자막을 0.5초 빠르게">−0.5</button>
@@ -66,7 +67,8 @@
         <summary>번역 다시 하기</summary>
         <p class="sub">받아 적은 원문은 그대로 두고 번역만 다시 합니다. 말투가 마음에 안 들 때 메모를 고쳐서 돌리세요.</p>
         <div id="sceneNote" class="note" hidden></div>
-        <label>말투 <select id="tone2"></select></label>
+        <div class="grid"><label>번역할 언어 <select id="target2"></select></label>
+        <label>말투 <select id="tone2"></select></label></div>
         <textarea id="notes2" rows="3" placeholder="예: 두 사람은 직장 선후배. 여자는 존댓말, 남자는 반말"></textarea>
         <div class="row end"><button id="btnRedo" class="primary">번역 다시 하기</button></div>
       </details>
@@ -76,6 +78,7 @@
     <div id="vNew" hidden>
       <div class="grid">
         <label>원어 <select id="lang"></select></label>
+        <label>번역할 언어 <select id="target"></select></label>
         <label>말투 <select id="tone"></select></label>
       </div>
       <textarea id="notes" rows="3" placeholder="(선택) 인물 관계나 말투 메모. 예: 두 사람은 연인, 서로 반말"></textarea>
@@ -84,6 +87,21 @@
       <div class="row end"><button id="btnCap">재생하면서 받아 적기</button></div>
       <p class="sub">영상을 처음으로 돌려 재생한 뒤 누르세요. 끝까지 재생해야 하고, 1.5배속까지는 괜찮습니다.</p>
     </div>
+
+    <!-- 저장해 둔 자막 쓰기 -->
+    <details id="vPick" hidden>
+      <summary>저장해 둔 자막 쓰기</summary>
+      <select id="pick" aria-label="저장해 둔 자막"></select>
+      <p id="pickNote" class="sub"></p>
+      <div class="row">
+        <button id="btnAttach">이 영상에 붙이기</button>
+        <button id="btnFloat">별도 창으로 띄우기</button>
+      </div>
+      <div class="row" id="rowFile">
+        <button id="btnFile">자막 파일 불러오기</button><input type="file" id="file" accept=".smi,.srt,.json" hidden>
+        <span class="sub">.smi .srt .json</span>
+      </div>
+    </details>
 
     <div id="vNoPage" class="sub" hidden>이 탭은 자막을 만들 수 없는 페이지입니다.</div>
     <div id="msg" class="note warn" hidden></div>

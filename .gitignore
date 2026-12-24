@@ -2,6 +2,7 @@
 helper/venv/
 helper/subs/
 helper/cache/
+helper/float.json
 __pycache__/
 *.pyc
 *.zip

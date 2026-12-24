@@ -32,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 SR = 16000
 HERE = Path(__file__).resolve().parent
 
@@ -56,6 +56,7 @@ DEFAULTS = {
     "save_files": True,                  # helper/subs 폴더에 .smi / .srt 도 같이 저장
     # 가진 영상 파일로 만들 때
     "file_lang": "auto",                 # ja / en / es ... 로 정해 두면 더 정확
+    "file_target": "ko",                 # 번역할 언어 ko / en / ja / es ...
     "file_tone": "auto",                 # auto / banmal / jondaet
     "cache_transcripts": True,           # 받아쓴 글을 helper/cache 에 두고, 다시 만들 때 번역만 한다
     "file_srt": False,                   # .smi 와 함께 .srt 도 만들지
@@ -500,6 +501,19 @@ def clean_line(out):
     return t.strip().strip("\"'“”‘’「」『』").strip()
 
 
+def good_out(text, src, target):
+    """good_ko 의 다른 언어판. 글자 종류만 봐도 엉뚱한 언어로 나온 것은 대부분 걸러진다."""
+    if target == "ko":
+        return good_ko(text, src)
+    if not text or _HANGUL.search(text) or len(text) > max(80, len(src) * 6):
+        return False
+    if target == "ja":
+        return bool(_KANA.search(text) or _HAN.search(text)) or not re.search(r"[^\W\d_]", text)
+    if _KANA.search(text) or (target != "zh" and _HAN.search(text)):
+        return False
+    return target != "zh" or bool(_HAN.search(text)) or not re.search(r"[^\W\d_]", text)
+
+
 def good_ko(ko, src):
     """번역다운가: 한글이 있고, 원문 글자가 남지 않았고, 터무니없이 길지 않다."""
     if not ko or _KANA.search(ko) or _HAN.search(ko):
@@ -531,16 +545,21 @@ def make_batches(cues):
     return out
 
 
-def batch_prompt(src_name, lang, tone, scene, notes, prev, lines, nxt=()):
-    p = [f"너는 영화 자막 번역가다. 아래 {src_name} 대사를 자연스러운 한국어 구어체 자막으로 번역해라.",
-         "- 말투: " + TONE_RULES.get(tone, TONE_RULES["auto"])]
+def batch_prompt(src_name, lang, tone, scene, notes, prev, lines, nxt=(), target="ko"):
+    out_name = LANG_NAMES.get(target, "한국어")
+    p = [f"너는 영화 자막 번역가다. 아래 {src_name} 대사를 자연스러운 {out_name} 구어체 자막으로 번역해라."]
+    if target == "ko":
+        p.append("- 말투: " + TONE_RULES.get(tone, TONE_RULES["auto"]))
+    else:
+        tone = "none"                            # 반말·존댓말 표시는 한국어로 옮길 때만 쓴다
+        p.append(f"- 원문의 격식과 분위기를 {out_name}에 맞게 살린다. 출력에 한국어를 쓰지 않는다.")
     if any(tone_tag(x, lang, tone) for x in lines):
         p.append("- 줄 앞의 (존댓말), (반말)은 원문의 말투다. 그대로 따르고, 표시는 출력하지 않는다.")
     p += ["- 먼저 앞뒤 대사를 이어서 읽고 누가 누구에게 무슨 말을 하는지 파악한 뒤 옮긴다. 묻는 말과 대답이 서로 맞아야 한다.",
           "- 한 문장이 여러 줄로 나뉘어 있으면 이어지는 문장으로 옮긴다.",
           "- 소리를 받아 적은 글이라 소리가 비슷한 다른 말로 잘못 적힌 곳이 있다. 흐름에 안 맞으면 원래 했을 말로 고쳐 옮긴다.",
           "- 뜻을 빼거나 순화하지 않는다.",
-          "- 번호마다 한 줄씩, 같은 번호를 붙여 한국어 번역만 출력한다. 원문이나 설명은 쓰지 않는다."]
+          f"- 번호마다 한 줄씩, 같은 번호를 붙여 {out_name} 번역만 출력한다. 원문이나 설명은 쓰지 않는다."]
     if notes:
         p += ["", "[인물과 말투 메모 — 가장 우선]", notes]
     if scene:
@@ -577,7 +596,8 @@ def translate_cues(tr, cues, opts, progress, should_stop):
     langs = [c.get("lang") or "" for c in todo]
     lang = max(set(langs), key=langs.count)
     src_name = LANG_NAMES.get(lang, "외국어")
-    if lang == "ko":
+    target = opts.get("target") if opts.get("target") in LANG_NAMES else "ko"
+    if lang == target:
         for c in todo:
             c["ko"] = c["src"]
         return "", ""
@@ -592,17 +612,17 @@ def translate_cues(tr, cues, opts, progress, should_stop):
         part = todo[i: end]
         lines = [c["src"] for c in part]
         got = parse_numbered(tr.chat(batch_prompt(src_name, lang, tone, scene, notes, prev[-k:], lines,
-                                                  [c["src"] for c in todo[end: end + 3]]),
+                                                  [c["src"] for c in todo[end: end + 3]], target),
                                      num_predict=80 * len(lines)), len(lines))
         for j, c in enumerate(part):
             ko = got.get(j, "")
             for temp in (0.2, 0.7):               # 이상한 줄만 따로 다시 시킨다
-                if good_ko(ko, c["src"]) or should_stop():
+                if good_out(ko, c["src"], target) or should_stop():
                     break
-                one = tr.chat(batch_prompt(src_name, lang, tone, "", notes, [], [c["src"]]), 100, temp)
+                one = tr.chat(batch_prompt(src_name, lang, tone, "", notes, [], [c["src"]], (), target), 100, temp)
                 ko = parse_numbered(one, 1).get(0) or clean_line((one.strip().splitlines() or [""])[0])
-            if good_ko(ko, c["src"]):
-                if not notes:                     # 메모가 있으면 메모의 말투가 우선
+            if good_out(ko, c["src"], target):
+                if target == "ko" and not notes:                     # 메모가 있으면 메모의 말투가 우선
                     ko = fix_tone(tr, src_name, c["src"], ko, tone_tag(c["src"], lang, tone))
                 c["ko"] = ko
                 prev.append((c["src"], ko))       # 제대로 된 번역만 다음 줄의 참고로 쓴다
@@ -838,6 +858,43 @@ class Recording:
         return out
 
 
+class FloatWindow:
+    """별도 자막 창(float_subs.py)을 띄우고, 크롬이 알려 주는 영상 시간을 전해 준다."""
+    def __init__(self, port):
+        self.port, self.proc, self.clock = port, None, None
+
+    def is_open(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def open(self, body):
+        cues = [{"s": float(c["s"]), "e": float(c["e"]), "ko": str(c.get("ko") or ""), "src": str(c.get("src") or "")}
+                for c in body.get("cues") or []]
+        if not cues:
+            raise JobError("띄울 자막이 없습니다")
+        self.close()
+        self.clock = None
+        fd, path = tempfile.mkstemp(prefix="smiag_float_", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"title": str(body.get("title") or ""), "dur": body.get("dur") or 0,
+                       "offset": body.get("offset") or 0, "port": self.port, "show": body.get("show") or "", "cues": cues}, f, ensure_ascii=False)
+        self.proc = subprocess.Popen([sys.executable, str(HERE / "float_subs.py"), "--json", path],
+                                     creationflags=0x08000000 if os.name == "nt" else 0)
+        time.sleep(1.0)
+        if not self.is_open():
+            raise JobError("자막 창을 열지 못했습니다. start.bat 창에 나온 글을 확인해 주세요.")
+
+    def close(self):
+        if self.is_open():
+            self.proc.terminate()
+
+    def view(self):
+        c = self.clock
+        if not c or time.time() - c["wall"] > 3:
+            return {"fresh": False}
+        run = (time.time() - c["wall"]) * c["rate"] if c["playing"] else 0
+        return {"fresh": True, "t": c["t"] + run, "rate": c["rate"], "playing": c["playing"]}
+
+
 class Engine:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -845,6 +902,7 @@ class Engine:
         self.tr = Translator(cfg)
         self.jobs = {}
         self.recs = {}
+        self.float = FloatWindow(int(cfg["port"]))
         self.q = queue.Queue()
         self.lock = threading.Lock()
         threading.Thread(target=self._worker, daemon=True).start()
@@ -949,7 +1007,11 @@ class Engine:
             if cues and not job.cancel:
                 job.result["saved"] = self._save_beside(Path(job.p["path"]), cues, title)
                 self._save_compare(title, cues)
-        elif self.cfg.get("save_files") and cues and not job.cancel:
+        if self.cfg.get("save_files") and cues and not job.cancel:
+            self._save_both(title, cues, dur)
+        if job.p.get("path"):
+            return
+        if self.cfg.get("save_files") and cues and not job.cancel:
             try:
                 d = HERE / "subs"
                 d.mkdir(exist_ok=True)
@@ -958,6 +1020,17 @@ class Engine:
                 (d / (name + ".srt")).write_bytes(to_srt(cues).encode("utf-8-sig"))
             except Exception as e:
                 log("파일 저장 실패(무시):", e)
+
+    def _save_both(self, title, cues, dur):
+        """원문과 번역이 함께 든 파일. 별도 자막 창에서 원문/번역을 골라 볼 때 쓴다."""
+        try:
+            d = HERE / "subs"
+            d.mkdir(exist_ok=True)
+            keep = [{k: c.get(k, "") for k in ("s", "e", "src", "ko", "lang")} for c in cues]
+            (d / (safe_name(title) + ".json")).write_text(
+                json.dumps({"smiag": 1, "title": title, "dur": round(dur, 2), "cues": keep}, ensure_ascii=False), encoding="utf-8")
+        except OSError as e:
+            log("파일 저장 실패(무시):", e)
 
     def _save_beside(self, video, cues, title):
         """영상 옆에 같은 이름으로 저장. 원래 있던 남의 자막은 덮어쓰지 않는다."""
@@ -1203,6 +1276,8 @@ class Handler(BaseHTTPRequestHandler):
                 "jobs": [j.view(False) for j in ENGINE.jobs.values()
                          if j.state not in ("done", "error", "cancelled")],
             })
+        if self.path == "/float/clock":
+            return self._send(200, ENGINE.float.view())
         m = re.fullmatch(r"/jobs/([0-9a-f]{12})", self.path)
         if m:
             job = ENGINE.jobs.get(m.group(1))
@@ -1240,6 +1315,19 @@ class Handler(BaseHTTPRequestHandler):
             if not re.match(r"^https?://", str(body.get("url") or "")):
                 return self._send(400, {"error": "링크가 올바르지 않습니다"})
             return self._send(200, ENGINE.submit("link", body).view())
+        if self.path == "/float":
+            try:
+                ENGINE.float.open(body)
+            except (JobError, OSError, KeyError, TypeError, ValueError) as e:
+                return self._send(400, {"error": str(e)})
+            return self._send(200, {"ok": True})
+        if self.path == "/float/clock":
+            try:
+                ENGINE.float.clock = {"t": float(body["vt"]), "wall": min(time.time(), float(body["wall"]) / 1000),
+                                      "rate": float(body.get("rate") or 1), "playing": bool(body.get("playing"))}
+            except (KeyError, TypeError, ValueError):
+                return self._send(400, {"error": "bad clock"})
+            return self._send(200, {"open": ENGINE.float.is_open()})
         if self.path == "/rec":
             for k in [k for k, r in ENGINE.recs.items() if time.time() - r.last > 6 * 3600]:
                 ENGINE.drop_rec(k)
@@ -1304,6 +1392,8 @@ def main():
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\n끝냅니다.")
+    finally:
+        ENGINE.float.close()
 
 
 if __name__ == "__main__":

@@ -104,7 +104,7 @@ def main():
         print(f"\n[{n}/{len(files)}] {name}")
         try:
             jid = runner.submit({"path": f, "title": os.path.splitext(name)[0], "lang": cfg["file_lang"],
-                                 "tone": cfg["file_tone"], "notes": notes, "skip_interj": True})
+                                 "tone": cfg["file_tone"], "target": cfg["file_target"], "notes": notes, "skip_interj": True})
             last = ""
             while True:
                 v = runner.view(jid)

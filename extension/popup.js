@@ -80,6 +80,11 @@ function render() {
     $('recWarn').hidden = !rec.warn; $('recWarn').textContent = rec.warn || '';
     $('sceneNote').hidden = !rec.note; $('sceneNote').textContent = rec.note ? '지난번에 파악한 장면: ' + rec.note : '';
   }
+  $('vPick').hidden = !!running || !!cap || !(picks.length || pageOk);
+  $('rowFile').hidden = !pageOk;
+  $('pick').hidden = !picks.length;
+  $('btnFloat').hidden = !picks.length;
+  $('btnFloat').disabled = !h;
   $('btnStart').disabled = !h;
   $('btnRedo').disabled = !h;
   $('btnCap').disabled = !h || !!st.rec;
@@ -112,6 +117,23 @@ async function refresh() {
   render();
 }
 
+let picks = [], pageDur = 0;
+async function loadPicks() {
+  const r = await call({ t: 'listSubs', tabId: tab && tab.id, url: pageOk ? tab.url : '' }).catch(() => ({ items: [] }));
+  picks = r.items; pageDur = r.dur || 0;
+  fill($('pick'), picks.map((p) => [p.key, (p.near ? '★ ' : '') + (p.title || p.key).slice(0, 40) + ' · ' + LS.clock(p.dur)]), '');
+  $('pick').value = picks.some((p) => p.key === key) ? key : (picks[0] || {}).key || '';
+  if (!rec && picks[0] && picks[0].near) $('vPick').open = true;
+  pickNote();
+}
+function pickNote() {
+  const p = picks.find((x) => x.key === $('pick').value);
+  $('btnAttach').hidden = !pageOk || !p || p.key === key;
+  $('pickNote').textContent = !p ? '' : p.near ? '★ 지금 영상과 길이가 같습니다.'
+    : pageDur && p.dur ? '지금 영상은 ' + LS.clock(pageDur) + '로 길이가 다릅니다. 많이 다르면 붙여도 나오지 않습니다.'
+    : '별도 창은 어떤 화면 위에든 띄울 수 있습니다.';
+}
+
 async function saveRec() {
   await chrome.storage.local.set({ ['sub:' + key]: rec });
   await call({ t: 'changed', key });
@@ -127,15 +149,48 @@ async function init() {
   fill($('lang'), LS.LANGS, settings.lang);
   fill($('tone'), LS.TONES, settings.tone);
   fill($('tone2'), LS.TONES, settings.tone);
+  fill($('target'), LS.TARGETS, settings.target);
+  fill($('target2'), LS.TARGETS, settings.target);
+  fill($('show'), LS.SHOWS, settings.show);
+  $('show').onchange = () => LS.setSettings({ show: $('show').value });
   $('chkEnabled').checked = settings.enabled;
   if (pageOk) await loadRec();
+  await loadPicks();
   render();
 
+  $('pick').onchange = pickNote;
+  $('btnAttach').onclick = async () => {
+    try { await call({ t: 'attachSub', from: $('pick').value, url: tab.url }); showMsg(''); await loadRec(); await loadPicks(); $('vPick').open = false; }
+    catch (e) { showMsg('붙이지 못했습니다: ' + e.message); }
+    render();
+  };
+  $('btnFile').onclick = () => $('file').click();
+  $('file').onchange = async () => {
+    const f = $('file').files[0];
+    if (!f) return;
+    try {
+      const buf = new Uint8Array(await f.arrayBuffer());
+      let text;
+      try { text = new TextDecoder(buf[0] === 0xff && buf[1] === 0xfe ? 'utf-16le' : 'utf-8', { fatal: true }).decode(buf); }
+      catch (e) { text = new TextDecoder('euc-kr').decode(buf); }      // 옛 한글 자막
+      const p = LS.parseSubs(f.name, text);
+      if (!p.cues.length) throw new Error('자막을 찾지 못했습니다');
+      await call({ t: 'importSub', url: tab.url, title: p.title || f.name.replace(/\.[^.]+$/, ''), dur: p.dur, cues: p.cues });
+      showMsg(''); await loadRec(); await loadPicks(); $('vPick').open = false;
+    } catch (e) { showMsg('파일을 읽지 못했습니다: ' + e.message); }
+    $('file').value = ''; render();
+  };
+  $('btnFloat').onclick = async () => {
+    showMsg(''); $('btnFloat').disabled = true;
+    try { await call({ t: 'floatOpen', key: $('pick').value, tabId: pageOk ? tab.id : 0 }); }
+    catch (e) { showMsg('창을 띄우지 못했습니다: ' + e.message); }
+    render();
+  };
   $('btnStart').onclick = async () => {
     showMsg('');
     $('btnStart').disabled = true;
     try {
-      await call({ t: 'start', tabId: tab.id, url: tab.url, title: tab.title || '', lang: $('lang').value, tone: $('tone').value, notes: $('notes').value.trim() });
+      await call({ t: 'start', tabId: tab.id, url: tab.url, title: tab.title || '', lang: $('lang').value, tone: $('tone').value, target: $('target').value, notes: $('notes').value.trim() });
     } catch (e) { showMsg('시작하지 못했습니다: ' + e.message); }
     refresh();
   };
@@ -144,7 +199,7 @@ async function init() {
     $('btnCap').disabled = true;
     try {
       const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
-      await call({ t: 'recStart', streamId, tabId: tab.id, url: tab.url, title: tab.title || '', lang: $('lang').value, tone: $('tone').value, notes: $('notes').value.trim(), listen: true });
+      await call({ t: 'recStart', streamId, tabId: tab.id, url: tab.url, title: tab.title || '', lang: $('lang').value, tone: $('tone').value, target: $('target').value, notes: $('notes').value.trim(), listen: true });
     } catch (e) { await refresh(); showMsg('시작하지 못했습니다: ' + e.message); return; }
     refresh();
   };
@@ -153,7 +208,7 @@ async function init() {
   $('chkListen').onchange = () => call({ t: 'recListen', on: $('chkListen').checked }).catch(() => {});
   $('btnRedo').onclick = async () => {
     showMsg('');
-    try { await call({ t: 'retranslate', key, tone: $('tone2').value, notes: $('notes2').value.trim() }); }
+    try { await call({ t: 'retranslate', key, tone: $('tone2').value, target: $('target2').value, notes: $('notes2').value.trim() }); }
     catch (e) { showMsg('시작하지 못했습니다: ' + e.message); }
     refresh();
   };
